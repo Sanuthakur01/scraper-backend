@@ -6,6 +6,7 @@
 import { phoneKey } from './normalize.js';
 
 // The remarks to choose from, as stored (id) and shown. DNP, Busy and Switched off: the call didn't get through.
+// Expired: the job is no longer open (also for a job removed since: PUT /outcomes still takes it).
 export const REMARKS = {
   dnp: 'DNP',
   busy: 'Busy',
@@ -14,6 +15,7 @@ export const REMARKS = {
   'not-person': 'Not the correct person',
   'cv-shared': 'CV shared',
   'no-openings': 'No openings',
+  expired: 'Expired',
   other: 'Others',
 };
 export const STUDENT_LIMIT = 60; // as for the students of a job (api/followUp.js)

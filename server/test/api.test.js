@@ -1581,6 +1581,46 @@ test('Busy and Switched off are remarks: saved, recorded in words, shown in the 
   }
 });
 
+test('a job removed since (its opening merged into a kept job): its numbers still get remarks, such as Expired, and students', async () => {
+  const job = await NonFilteredJob.create({
+    fingerprint: 'gone1', title: 'Data Analyst G', company: 'Gone Co', course: 'data-analyst', cities: ['Pune'],
+    firstSeenAt: new Date(Date.now() - HOUR), lastSeenAt: new Date(Date.now() - HOUR), primaryPlatform: 'Naukri', platforms: ['Naukri'], sourceKeys: ['GN:1'],
+  });
+  const put = async (body) => {
+    const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ job: String(job._id), field: 'phone', ...body }) });
+    return { status: res.status, body: await res.json() };
+  };
+  const latest = async () => (await Activity.find({ 'job.id': job._id }).sort({ at: -1, _id: -1 }).limit(1).lean())[0];
+  try {
+    // Given to a student while the job was there; then the job goes.
+    assert.equal((await put({ value: '95000 00001', student: 'Riya', add: true })).status, 200);
+    await NonFilteredJob.deleteOne({ _id: job._id });
+
+    // A remark still saves on the student's call, recorded under the job as the activity record last named it.
+    let res = await put({ value: '95000 00001', student: 'Riya', status: 'expired' });
+    assert.deepEqual([res.status, res.body.outcome.student, res.body.outcome.status, res.body.assignedTo], [200, 'Riya', 'expired', []]);
+    let entry = await latest();
+    assert.deepEqual([entry.job.set, entry.job.company, entry.job.title, entry.job.course], ['nonfiltered', 'Gone Co', 'Data Analyst G', 'data-analyst']);
+    assert.deepEqual(entry.changes.map((c) => [c.field, c.after]), [['contactRemark', ['Expired']]]);
+
+    // Given to another student and taken back: only the number's students change (no "Assigned to" list now).
+    res = await put({ value: '95000 00001', student: 'Aman', add: true });
+    assert.deepEqual([res.status, res.body.outcomes.map((o) => o.student)], [200, ['Riya', 'Aman']]);
+    assert.deepEqual((await latest()).changes.map((c) => c.field), ['contactStudent']);
+    res = await put({ value: '95000 00001', student: 'Aman', remove: true });
+    assert.deepEqual([res.status, res.body.outcomes.map((o) => o.student)], [200, ['Riya']]);
+    assert.equal(await NonFilteredJob.countDocuments({ _id: job._id }), 0, 'the job is not made again');
+
+    // A job the activity record never named is still not found.
+    res = await put({ value: '95000 00001', status: 'expired', job: '0123456789abcdef01234567' });
+    assert.deepEqual([res.status, res.body.error], [404, 'Job not found. It may have been removed.']);
+  } finally {
+    await NonFilteredJob.deleteOne({ _id: job._id });
+    await Activity.deleteMany({ 'job.id': job._id });
+    await ContactOutcome.deleteMany({ job: job._id });
+  }
+});
+
 test('review board: each number with each student it was given to (or with feedback) in the period, and the numbers not given out yet', async () => {
   const DAY = 24 * HOUR;
   const job = await Job.create({

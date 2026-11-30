@@ -270,7 +270,7 @@ const contactOutcomeSchema = new mongoose.Schema(
     key: { type: String, required: true },
     value: String, // as written
     student: String,
-    status: String, // dnp | busy | switched-off | wrong | not-person | cv-shared | no-openings | other (outcomes.js REMARKS)
+    status: String, // dnp | busy | switched-off | wrong | not-person | cv-shared | no-openings | expired | other (outcomes.js REMARKS)
     note: String, // the words of an "Others" remark
     // Every remark recorded on this call, oldest first (a new one is added, never replacing the ones before);
     // status and note are the latest. Absent on a record from before 23 Nov 2026: its one remark is status/note.

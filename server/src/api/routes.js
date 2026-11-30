@@ -1617,7 +1617,17 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
     model = NonFilteredJob;
     job = await NonFilteredJob.findById(jobId, fields).lean();
   }
-  if (!job) return res.status(404).json({ error: 'Job not found. It may have been removed.' });
+  // A job removed since (e.g. a non-filtered job whose opening turned up among the kept jobs, which took its HR
+  // details): its numbers still get students and remarks ("Expired"), under the job as the activity record last
+  // named it. Only its "Assigned to" list went with it. A job the record never named is not found.
+  let gone = null;
+  if (!job) {
+    gone = (await Activity.findOne({ 'job.id': jobId }, { job: 1 }).sort({ at: -1, _id: -1 }).lean())?.job ?? null;
+    if (!gone?.id) return res.status(404).json({ error: JOB_GONE });
+    model = null;
+    job = { _id: gone.id, title: gone.title, company: gone.company, course: gone.course };
+  }
+  const jobRef = { id: job._id, set: gone ? gone.set : model === Job ? 'filtered' : 'nonfiltered', title: job.title, company: job.company, course: job.course };
 
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
   const docs = await ContactOutcome.find({ job: job._id, field, key }).sort({ _id: 1 }).lean();
@@ -1637,11 +1647,11 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
   const next = remove ? { status: '', note: '' } : remarking ? { status: input.value.status, note: input.value.note } : was;
 
   // The job's "Assigned to" list: the student on it; one taken back leaves it unless another of the job's
-  // numbers/emails is still theirs.
+  // numbers/emails is still theirs. A job removed since has none.
   const students = job.manual?.assignedTo ?? [];
   let nextStudents = students;
-  if (student && !remove && !students.some((s) => same(s, student))) nextStudents = [...students, student];
-  if (remove && mine) {
+  if (model && student && !remove && !students.some((s) => same(s, student))) nextStudents = [...students, student];
+  if (model && remove && mine) {
     const stillGiven = await ContactOutcome.exists({ job: job._id, _id: { $ne: mine._id }, student: new RegExp(`^${escapeRegex(student)}$`, 'i') });
     if (!stillGiven) nextStudents = nextStudents.filter((s) => !same(s, student));
   }
@@ -1672,7 +1682,7 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
     actor: req.person,
     ...(req.via ? { via: req.via } : {}),
     action: overallAction(changes),
-    job: { id: job._id, set: model === Job ? 'filtered' : 'nonfiltered', title: job.title, company: job.company, course: job.course },
+    job: jobRef,
     changes,
   });
   try {
