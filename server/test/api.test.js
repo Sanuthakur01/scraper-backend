@@ -193,7 +193,7 @@ test('the same number typed twice in one entry is kept once', () => {
   assert.deepEqual(parseFollowUpInput({ phone: '98450 12345' }).value.phoneKeys, ['9845012345']);
 });
 
-test('several phone numbers and emails, one per box: up to 10 each, kept once, a wrong one named', () => {
+test('several phone numbers and emails, one per box: up to 10 numbers and 20 emails, kept once, a wrong one named', () => {
   const ok = parseFollowUpInput({
     phone: ['98450 12345', '', ' 080 4123 4567 ', '+91 98450-12345'],
     email: ['hr@acme.in', 'HR@acme.in', 'anil@acme.in', ''],
@@ -209,8 +209,9 @@ test('several phone numbers and emails, one per box: up to 10 each, kept once, a
   const eleven = Array.from({ length: 11 }, (_, i) => `90000 000${String(i + 10)}`);
   assert.equal(parseFollowUpInput({ phone: eleven.slice(0, 10) }).value.phoneKeys.length, 10);
   assert.equal(parseFollowUpInput({ phone: eleven }).error, 'Phone: at most 10 numbers per job.');
-  assert.equal(parseFollowUpInput({ email: eleven.slice(0, 10).map((_, i) => `hr${i}@acme.in`) }).value.email.split(', ').length, 10);
-  assert.equal(parseFollowUpInput({ email: eleven.map((_, i) => `hr${i}@acme.in`) }).error, 'Email: at most 10 addresses per job.');
+  const emails = (n) => Array.from({ length: n }, (_, i) => `hr${i}@acme.in`);
+  assert.equal(parseFollowUpInput({ email: emails(20) }).value.email.split(', ').length, 20, 'up to 20 emails (since 30 Nov 2026)');
+  assert.equal(parseFollowUpInput({ email: emails(21) }).error, 'Email: at most 20 addresses per job.');
 });
 
 test('a job can be assigned to several students: saved, shown, searched, in the CSV, not counted as HR details', async () => {
@@ -1761,5 +1762,87 @@ test('performance report: where each number and email was found, as the Found by
   const report = await (await fetch(`${base}/performance?days=1`)).json();
   const sourceOf = Object.fromEntries(report.rows.filter((r) => String(r.job.id) === String(job._id)).map((r) => [r.value, r.foundBy]));
   assert.deepEqual(sourceOf, { '93456 79100': '', '93456 79101': 'Apollo', '93456 79102': 'Apollo', '93456 79103': 'SignalHire' });
+  await Promise.all([Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
+});
+
+test("a save from a page opened earlier keeps what others saved since: only that person's own changes are made", async () => {
+  const now = Date.now();
+  const job = await Job.create({
+    fingerprint: 'stale1', title: 'Sales MIS Analyst', company: 'Stale Finance', course: 'data-analyst', cities: ['Pune'],
+    firstSeenAt: new Date(now - HOUR), lastSeenAt: new Date(now - HOUR), sourceKeys: ['X:stale1'], primaryPlatform: 'Naukri', platforms: ['Naukri'],
+  });
+  const put = (body, as) =>
+    fetch(`${base}/jobs/${job._id}/follow-up`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${as}` }, body: JSON.stringify(body) });
+  const stored = async () => (await Job.findById(job._id).lean()).manual;
+  const latest = async () => (await Activity.find({ 'job.id': job._id }).sort({ at: -1, _id: -1 }).lean())[0];
+  const vanshika = 'RESEARCH_TEAM:vanshika@example.com';
+  const shubhangi = 'RESEARCH_TEAM:shubhangi@example.com';
+  const neha = 'STUDENT_MANAGEMENT:neha@example.com';
+  // A page's details as the dashboard's editor starts from them (ContactForm draftFrom): an empty list is one empty box.
+  const pageOf = (c) => ({
+    hrName: c.hrNames.length ? c.hrNames : [''], hrProfile: c.hrProfiles.length ? c.hrProfiles : [''], foundBy: c.foundBy,
+    phone: c.phone ? c.phone.split(', ') : [''], email: c.email ? c.email.split(', ') : [''],
+    assignedTo: c.assignedTo.length ? c.assignedTo : [''], remarks: c.remarks,
+  });
+  const save = async (page, changes, as) => {
+    const res = await put({ ...page, ...changes, base: page }, as);
+    return { status: res.status, body: await res.json() };
+  };
+
+  // 3:48 pm: Vanshika adds a number and an email; her page now shows them, and stays open.
+  const first = await save(pageOf({ hrNames: [], hrProfiles: [], foundBy: '', phone: '', email: '', assignedTo: [], remarks: '' }), { foundBy: 'linkedin', phone: ['95819 12324'], email: ['first@stale.example'] }, vanshika);
+  assert.equal(first.status, 200);
+  const vanshikasPage = pageOf(first.body.contact);
+  // 4:11 pm: Shubhangi adds two emails; 4:18 pm: Neha assigns the job to Sourabh (each from a fresh page).
+  let fresh = await save(vanshikasPage, { email: ['first@stale.example', 'ashish@stale.example', 'chandan@stale.example'] }, shubhangi);
+  assert.equal(fresh.status, 200);
+  fresh = await save(pageOf(fresh.body.contact), { assignedTo: ['sourabh'] }, neha);
+  assert.equal(fresh.status, 200);
+
+  // 4:24 pm: Vanshika adds nine emails on the page she opened at 3:48: Shubhangi's emails and Sourabh stay.
+  const nine = Array.from({ length: 9 }, (_, i) => `new${i}@stale.example`);
+  const late = await save(vanshikasPage, { email: ['first@stale.example', ...nine] }, vanshika);
+  assert.equal(late.status, 200);
+  assert.equal((await stored()).email, ['first@stale.example', 'ashish@stale.example', 'chandan@stale.example', ...nine].join(', '), 'what is there now, then what she added');
+  assert.deepEqual((await stored()).assignedTo, ['sourabh'], 'the student assigned meanwhile is kept');
+  assert.deepEqual(late.body.contact.assignedTo, ['sourabh'], 'her page gets the job as it is now');
+  const entry = await latest();
+  assert.deepEqual(entry.changes.map((c) => [c.field, c.change, c.added, c.removed]), [['email', 'edited', nine, []]], 'recorded: only her nine emails, nothing removed');
+
+  // What she removes on that old page goes; what she didn't touch stays; a number she only rewrote is kept her way.
+  const removed = await save(vanshikasPage, { phone: ['9581912324'], email: [] }, vanshika);
+  assert.equal(removed.status, 200);
+  assert.equal((await stored()).email, ['ashish@stale.example', 'chandan@stale.example', ...nine].join(', '), 'only the email her page showed is removed');
+  assert.equal((await stored()).phone, '9581912324');
+
+  // Something removed by someone else stays removed; notes changed by someone else stay unless she changes them.
+  const oldPage = pageOf(removed.body.contact);
+  fresh = await save(oldPage, { email: oldPage.email.filter((e) => e !== 'chandan@stale.example'), remarks: 'Send CVs by Friday' }, shubhangi);
+  assert.equal(fresh.status, 200);
+  const named = await save(oldPage, { hrName: ['Aditya Thota'] }, vanshika);
+  assert.equal(named.status, 200);
+  const now2 = await stored();
+  assert.ok(!now2.email.includes('chandan@'), 'not brought back by a page that still showed it');
+  assert.equal(now2.remarks, 'Send CVs by Friday', "Shubhangi's notes are kept");
+  assert.deepEqual(now2.hrNames, ['Aditya Thota']);
+  const noted = await save(oldPage, { remarks: 'Called HR' }, vanshika);
+  assert.equal(noted.status, 200);
+  assert.equal((await stored()).remarks, 'Called HR', 'notes she changed are hers');
+
+  // Together over a limit (20 emails): refused, saying why; nothing saved or recorded.
+  const count = await Activity.countDocuments({ 'job.id': job._id });
+  const before = (await stored()).email;
+  const elevenMore = Array.from({ length: 11 }, (_, i) => `more${i}@stale.example`);
+  const small = pageOf({ hrNames: [], hrProfiles: [], foundBy: 'linkedin', phone: '', email: 'ashish@stale.example', assignedTo: [], remarks: '' });
+  const over = await save(small, { email: ['ashish@stale.example', ...elevenMore] }, vanshika);
+  assert.equal(over.status, 409);
+  assert.match(over.body.error, /^Email: at most 20 addresses per job\. Someone else changed this job's HR details after you opened it/);
+  assert.equal((await stored()).email, before);
+  assert.equal(await Activity.countDocuments({ 'job.id': job._id }), count);
+
+  // Without base (the API, a dashboard from before this): what is sent replaces the details, as before.
+  const replaced = await put({ foundBy: 'linkedin', phone: ['9581912324'], email: ['only@stale.example'], assignedTo: ['sourabh'], remarks: '' }, vanshika);
+  assert.equal(replaced.status, 200);
+  assert.equal((await stored()).email, 'only@stale.example');
   await Promise.all([Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
 });

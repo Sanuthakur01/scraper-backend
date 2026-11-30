@@ -12,7 +12,7 @@ import { requirePermission } from '../auth.js';
 import { HIDDEN_CITIES, SKILL_NAMES, companyKey, phoneKey } from '../normalize.js';
 import { hiringPartners } from '../companies.js';
 import { skillGaps, skillPlan } from '../skillGaps.js';
-import { contactView, findPhoneOwner, FOUND_BY_REQUIRED, jobRow, manualRecord, MAX_STUDENTS, parseFollowUpInput, PHONE_EXISTS, phoneKeysOf, sameCompanyValues } from './followUp.js';
+import { contactView, findPhoneOwner, FOUND_BY_REQUIRED, jobRow, manualRecord, MAX_STUDENTS, mergeEdit, parseFollowUpInput, PHONE_EXISTS, phoneKeysOf, sameCompanyValues } from './followUp.js';
 import { companySpellings, forgetCompanySpellings, hasTypedHr, sameCompanyOf } from '../sameCompany.js';
 import { addedJobDoc, checkAddedJob, findDuplicate, findEarlierInOtherSet, parseAddedJobInput, TEAM_PLATFORM } from '../addedJobs.js';
 // The HR contact details "Found by" is about (activity.js field names).
@@ -762,7 +762,9 @@ async function withSameCompany(docs) {
 // emails the same company's other jobs already have are marked in it (`known`: copied, not found). copiedFrom: the
 // same company's job the HR contact was copied from ("Use this HR"; Found by isn't needed then). newJob: the job was
 // just added by hand (POST /added-jobs), { url, newCompany }: recorded with the record, which is then written even
-// when no HR contact came with it. Returns { job, known } (known: { phone, email }, the added numbers and emails the
+// when no HR contact came with it. edit: { sent, base }, a save from the dashboard (PUT /jobs/:id/follow-up): only
+// the person's own changes, made on the job's details as they are now (mergeEdit), not value; refused with 409 and
+// CHANGED_MEANWHILE when together they go over a limit (e.g. 20 emails). Returns { job, known } (known: { phone, email }, the added numbers and emails the
 // same company's other jobs already have, as recorded: not new contacts) or, when refused, { status, error, detail? }:
 // 404 the job is gone; 409 PHONE_EXISTS, a number another company's job already has (`detail` says which); 400
 // FOUND_BY_REQUIRED. Once the job is saved it never fails: a failed same-company look-up only leaves that part out.
@@ -773,7 +775,8 @@ const phoneTaken = (owner, phones) => {
   const where = `"${owner.job.title}"${owner.job.company ? ` at ${owner.job.company}` : ''}`;
   return { status: 409, error: PHONE_EXISTS, detail: `${number} is already saved on ${where}.` };
 };
-export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob } = {}) {
+const CHANGED_MEANWHILE = "Someone else changed this job's HR details after you opened it: reload the page (F5) to see them.";
+export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob, edit } = {}) {
   const fields = { foundPhones: 1, foundEmails: 1, manual: 1, title: 1, company: 1, course: 1 };
   let model = Job;
   let current = await Job.findById(id, fields).lean();
@@ -782,6 +785,11 @@ export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob 
     current = await NonFilteredJob.findById(id, fields).lean();
   }
   if (!current) return { status: 404, error: JOB_GONE };
+  if (edit) {
+    const merged = parseFollowUpInput(mergeEdit(contactView(current), edit.sent, edit.base));
+    if (merged.error) return { status: 409, error: `${merged.error} ${CHANGED_MEANWHILE}` };
+    value = merged.value;
+  }
   const owner = await findPhoneOwner(value.phoneKeys, current);
   if (owner) return phoneTaken(owner, value.phone);
 
@@ -838,11 +846,17 @@ export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob 
 
 // The HR details typed in for one job, from its details window. Only a signed-in person whose role may edit HR
 // details (src/auth.js).
-router.put('/jobs/:id/follow-up', requirePermission('edit-hr-details'), express.json({ limit: '10kb' }), wrap(async (req, res) => {
+// base (sent by the dashboard since 30 Nov 2026): the details as the person's page showed them when they started
+// editing. Then only their own changes are made, on the job's details as they are now, so a page opened a while ago
+// can't undo what others saved since (saveFollowUp's edit). Without it (the API, an older dashboard) the details
+// are replaced with what is sent.
+router.put('/jobs/:id/follow-up', requirePermission('edit-hr-details'), express.json({ limit: '32kb' }), wrap(async (req, res) => {
   if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ error: JOB_GONE });
   const input = parseFollowUpInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
-  const saved = await saveFollowUp(req.params.id, input.value, req.person, req.via);
+  const { base } = req.body;
+  const edit = base && typeof base === 'object' && !Array.isArray(base) ? { sent: req.body, base } : undefined;
+  const saved = await saveFollowUp(req.params.id, input.value, req.person, req.via, { edit });
   if (saved.error) return res.status(saved.status).json({ error: saved.error, ...(saved.detail ? { detail: saved.detail } : {}) });
   res.json(saved.job);
 }));

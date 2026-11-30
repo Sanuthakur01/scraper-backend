@@ -15,9 +15,10 @@ export const PHONE_EXISTS = 'This number already exists.';
 export const HR_SOURCES = { signalhire: 'SignalHire', apollo: 'Apollo', linkedin: 'LinkedIn', naukri: 'Naukri', indeed: 'Indeed', apify: 'Apify', 'incoming-call': 'Incoming call' };
 export const FOUND_BY_REQUIRED = `Found by: choose where the HR contact was found (${Object.values(HR_SOURCES).join(', ')}).`;
 
-// Phone numbers, email addresses, HR names and HR profile links a job can have typed in (each; the
-// dashboard has a box for each value).
+// Phone numbers, HR names and HR profile links a job can have typed in (each; the dashboard has a box for each
+// value), and email addresses: more, a company's HR team often has many (raised from 10 on 30 Nov 2026).
 export const MAX_ENTRIES = 10;
+export const MAX_EMAILS = 20;
 // Students a job can be assigned to (one box each), and the longest name.
 export const MAX_STUDENTS = 20;
 const NAME_LIMIT = 60;
@@ -78,7 +79,7 @@ export const jobRow = ({ foundPhones, foundEmails, manual, ...job }) => ({
 
 // Checks what was typed in. Returns { value: { hrNames, hrProfiles, foundBy, phone, phoneKeys, email, remarks, assignedTo } }
 // or { error: 'message' }. HR names and profile links: up to MAX_ENTRIES each, one per box.
-// Up to MAX_ENTRIES phone numbers and as many email addresses, each sent in its own box (a list) or
+// Up to MAX_ENTRIES phone numbers and MAX_EMAILS email addresses, each sent in its own box (a list) or
 // separated by commas; they are stored as one comma-separated text ("98765 43210, 080 4123 4567").
 // The same number or address twice is kept once. A wrong entry is named in the message. Empty = nothing entered.
 export function parseFollowUpInput(body) {
@@ -113,7 +114,7 @@ export function parseFollowUpInput(body) {
   const badEmail = typedEmails.find((e) => !EMAIL.test(e) || e.length > EMAIL_LIMIT);
   if (badEmail) return { error: `Email: "${clip(badEmail)}" is not an email address. Enter it like hr@company.com.` };
   const emails = typedEmails.filter((e, i) => typedEmails.findIndex((f) => f.toLowerCase() === e.toLowerCase()) === i);
-  if (emails.length > MAX_ENTRIES) return { error: `Email: at most ${MAX_ENTRIES} addresses per job.` };
+  if (emails.length > MAX_EMAILS) return { error: `Email: at most ${MAX_EMAILS} addresses per job.` };
 
   // Where the HR contact was found: one of HR_SOURCES ('' = not sent; whether it is needed is the route's to say).
   const foundBy = body.foundBy == null ? '' : String(body.foundBy).trim().toLowerCase();
@@ -130,6 +131,42 @@ export function parseFollowUpInput(body) {
 }
 
 const clip = (text) => (text.length > 40 ? `${text.slice(0, 40)}…` : text);
+
+// A save from a page opened a while ago, made on the job's details as they are now, so nothing someone else saved
+// in the meantime is lost (30 Nov 2026: a page opened before two emails and a student were added saved without
+// them, and they were gone). sent: what the person saves; base: the details as their page showed them (both as
+// PUT /jobs/:id/follow-up takes them); current: the job's details now (contactView). In each list, what the person
+// removed goes, what they added comes after what is there now, and a value they only rewrote (the same number
+// written another way) is kept as they wrote it; what someone else removed stays removed. The notes and Found by
+// are theirs only if they changed them. Returns a body for parseFollowUpInput (which checks the limits).
+const lower = (v) => v.toLowerCase();
+const LIST_FIELDS = {
+  // field: [where its values are in contactView, how its values are split, the same value however written]
+  hrName: ['hrNames', /[,;\n]/, lower],
+  hrProfile: ['hrProfiles', /[\s,;]+/, (v) => profileKey(profileUrl(v) ?? v)],
+  phone: ['phone', /[,;/]/, phoneKey],
+  email: ['email', /[,;\s]+/, lower],
+  assignedTo: ['assignedTo', /[,;\n]/, lower],
+};
+const sameText = (a, b) => String(a ?? '').replace(/\r\n?/g, '\n').trim() === String(b ?? '').replace(/\r\n?/g, '\n').trim();
+export function mergeEdit(current, sent, base) {
+  const body = {};
+  for (const [field, [shown, separators, keyOf]] of Object.entries(LIST_FIELDS)) {
+    const before = new Map(entriesOf(base[field], separators).map((v) => [keyOf(v), v]));
+    const mine = new Map(entriesOf(sent[field], separators).map((v) => [keyOf(v), v]));
+    const out = new Map();
+    for (const v of entriesOf(current[shown], separators)) {
+      const k = keyOf(v);
+      if (out.has(k) || (before.has(k) && !mine.has(k))) continue; // removed by the person
+      out.set(k, before.has(k) && mine.has(k) && mine.get(k) !== before.get(k) ? mine.get(k) : v); // rewritten by them: theirs
+    }
+    for (const [k, v] of mine) if (!before.has(k) && !out.has(k)) out.set(k, v); // added by the person
+    body[field] = [...out.values()];
+  }
+  body.remarks = sameText(sent.remarks, base.remarks) ? current.remarks : sent.remarks;
+  body.foundBy = sameText(sent.foundBy, base.foundBy) ? current.foundBy : sent.foundBy;
+  return body;
+}
 
 // The `manual` field to store from what was typed in, or null when nothing is entered (the field is removed).
 export function manualRecord({ hrNames = [], hrProfiles = [], foundBy = '', phone, phoneKeys, email, remarks, assignedTo = [] }, now) {
