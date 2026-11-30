@@ -1348,6 +1348,7 @@ test('the CVs shared, for points: once per call, on the day the CV was shared, c
     assert.ok(!today.rows.some((r) => r.value === '97222 33344'), "added two days ago: not today's row");
     const riya = today.cvShared.find((e) => e.value === '97222 33344' && e.student === 'Riya Sen');
     assert.equal(Date.parse(riya.addedAt), now - 2 * DAY);
+    assert.equal(riya.companyKey, 'points', "its company's key, as the rows have it (Points Co)");
     assert.deepEqual(await events(`from=${day(now - DAY)}&to=${day(now - DAY)}`), [], 'yesterday: none');
     assert.deepEqual(today.points, { phone: 1.5, email: 1, cvShared: 5 }, 'what each activity scores');
   } finally {

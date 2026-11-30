@@ -1031,7 +1031,7 @@ async function contactRows(range, keep = () => true) {
 // "CV shared" (the same call again, or a later remark on it, doesn't count it twice), when that was in the range.
 // Each with who recorded it, whose call it was, and who found the contact: the person who added it to the job
 // (finder: whose points they are; null when it came from the job post, from the same company's earlier job, or
-// from before the record began: nobody's) and when. Newest first.
+// from before the record began: nobody's) and when, and its company's key (as the rows have it). Newest first.
 async function cvSharedEvents(range) {
   const label = REMARKS['cv-shared'];
   const jobIds = await Activity.distinct('job.id', { at: { $gte: range.start, $lt: range.end }, changes: { $elemMatch: { field: 'contactRemark', after: label } } });
@@ -1072,6 +1072,7 @@ async function cvSharedEvents(range) {
           by: person(entry.actor),
           student,
           job: { id: jobId, set, title, company, course },
+          companyKey: companyKey(company),
           field,
           value,
           key: contactKey(field, value),
