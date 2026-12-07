@@ -1706,6 +1706,136 @@ test('review board: each number with each student it was given to (or with feedb
   }
 });
 
+test("one number at a company's openings (a role posted city by city): given out and remarked once, at each of them, and one row on the Review board; a student who has it already is asked about first", async () => {
+  const DAY = 24 * HOUR;
+  const now = Date.now();
+  const opening = (n, city, extra = {}) => ({
+    fingerprint: `multi${n}`, title: 'MIS Executive', company: 'Multi City Co', course: 'data-analyst', cities: [city],
+    firstSeenAt: new Date(now - HOUR), lastSeenAt: new Date(now - HOUR), primaryPlatform: 'Naukri', platforms: ['Naukri'], sourceKeys: [`MC:${n}`], ...extra,
+  });
+  const jobs = await Job.create([
+    opening(1, 'Nagpur'),
+    opening(2, 'Pune'),
+    opening(3, 'Delhi'),
+    opening(4, 'Pune', { title: 'Data Scientist', course: 'data-science' }), // another course: a number of its own there
+    opening(5, 'Indore', { firstSeenAt: new Date(now - 3 * DAY) }), // the company hiring again: its number added another day
+    opening(6, 'Mumbai', { company: 'Fresh Hiring Pvt Ltd' }),
+    opening(7, 'Chennai', { company: 'Fresh Hiring Private Limited' }),
+  ]);
+  const [nagpur, pune, delhi, science, later, fresh1, fresh2] = jobs;
+  const id = (job) => String(job._id);
+  const role = [nagpur, pune, delhi].map(id);
+  const put = async (body) => {
+    const res = await fetch(`${base}/outcomes`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:caller3@example.com' },
+      body: JSON.stringify({ field: 'phone', value: '94000 00001', ...body }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const callsAt = async (job) => (await ContactOutcome.find({ job: job._id, key: '9400000001' }).sort({ _id: 1 }).lean()).map((o) => [o.student, o.status ?? '']);
+  try {
+    // Found at the Nagpur opening, then saved at the company's other openings: copies of it.
+    assert.equal((await putAs(nagpur._id, { ...empty, phone: ['94000 00001'] }, 'RESEARCH_TEAM:finder@example.com')).status, 200);
+    for (const job of [pune, delhi, science]) assert.equal((await putAs(job._id, { ...empty, phone: ['94000 00001'] }, 'RESEARCH_TEAM:copier@example.com')).status, 200);
+    const copy = await Activity.findOne({ 'job.id': pune._id, 'changes.field': 'phone' }).lean();
+    assert.deepEqual(copy.changes.find((c) => c.field === 'phone').known, ['94000 00001']);
+    // ...and three days ago at the opening the company posted then.
+    await Activity.create({
+      at: new Date(now - 3 * DAY),
+      actor: { userId: 'user_copier', email: 'copier@example.com', name: 'Copier', role: 'RESEARCH_TEAM' },
+      action: 'added',
+      job: { id: later._id, set: 'filtered', title: later.title, company: later.company, course: later.course },
+      changes: [{ field: 'phone', change: 'added', before: [], after: ['94000 00001'], added: ['94000 00001'], removed: [], known: ['94000 00001'] }],
+    });
+    // An email at two openings of another company (its name written two ways), not given out.
+    assert.equal((await putAs(fresh1._id, { ...empty, email: ['hr@fresh.in'] }, 'RESEARCH_TEAM:finder@example.com')).status, 200);
+    assert.equal((await putAs(fresh2._id, { ...empty, email: ['hr@fresh.in'] }, 'RESEARCH_TEAM:copier@example.com')).status, 200);
+
+    // Assign numbers has each opening's cities, to show a number's openings in one row.
+    const perf = await (await fetch(`${base}/performance?days=1&copies=1`)).json();
+    const perfRow = (job) => perf.rows.find((r) => String(r.job.id) === id(job));
+    assert.deepEqual([perfRow(nagpur).cities, perfRow(nagpur).copied, perfRow(pune).cities, perfRow(pune).copied], [['Nagpur'], false, ['Pune'], true]);
+
+    // Given to a student once for the role: saved at each opening, each on its job's list, each recorded.
+    const records = await Activity.countDocuments();
+    let res = await put({ job: id(nagpur), jobs: role, student: 'Kabir', add: true });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual([res.body.outcomes.map((o) => o.student), res.body.assignedTo, Object.keys(res.body.jobs).sort()], [['Kabir'], ['Kabir'], [...role].sort()]);
+    for (const job of [nagpur, pune, delhi]) {
+      assert.deepEqual([res.body.jobs[id(job)].outcomes.map((o) => o.student), res.body.jobs[id(job)].assignedTo], [['Kabir'], ['Kabir']]);
+      assert.deepEqual((await Job.findById(job._id).lean()).manual.assignedTo, ['Kabir']);
+    }
+    assert.equal(await Activity.countDocuments(), records + 3, 'one record per opening');
+
+    // Given to them at another opening of the company: asked about first, saying where they have it (nothing saved);
+    // given when asked for again.
+    res = await put({ job: id(science), student: 'kabir', add: true });
+    assert.deepEqual(
+      [res.status, res.body.code, res.body.error, res.body.student, res.body.already.map((j) => j.cities[0])],
+      [409, 'already-has', 'Kabir already has this number (Multi City Co: Nagpur, Pune, Delhi).', 'Kabir', ['Nagpur', 'Pune', 'Delhi']],
+    );
+    assert.deepEqual([await callsAt(science), await Activity.countDocuments()], [[], records + 3]);
+    res = await put({ job: id(science), student: 'kabir', add: true, again: true });
+    assert.deepEqual([res.status, await callsAt(science)], [200, [['kabir', '']]]);
+    // A remark that would give it to them first is asked about too; a student without it anywhere is not.
+    res = await put({ job: id(later), student: 'KABIR', status: 'dnp' });
+    assert.deepEqual([res.status, res.body.error], [409, 'Kabir already has this number (Multi City Co: Nagpur, Pune, Delhi).']);
+    assert.equal((await put({ job: id(later), student: 'Sana', add: true })).status, 200);
+    assert.equal((await put({ job: id(delhi), student: 'Riya', add: true })).status, 200);
+
+    // A remark on a student's call, once for the role: at each opening where they have it.
+    res = await put({ job: id(pune), jobs: role, student: 'kabir', status: 'cv-shared' });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    res = await put({ job: id(nagpur), jobs: role, student: 'Riya', status: 'dnp' });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(
+      [await callsAt(nagpur), await callsAt(pune), await callsAt(delhi)],
+      [[['Kabir', 'cv-shared']], [['Kabir', 'cv-shared']], [['Kabir', 'cv-shared'], ['Riya', 'dnp']]],
+      'Riya has it at Delhi only: her remark is there',
+    );
+    assert.deepEqual(res.body.jobs[id(delhi)].outcomes.map((o) => [o.student, o.status]), [['Kabir', 'cv-shared'], ['Riya', 'dnp']]);
+
+    // Only one company's openings; job ids only.
+    res = await put({ job: id(nagpur), jobs: [id(nagpur), id(fresh1)], student: 'Aman', add: true });
+    assert.deepEqual([res.status, res.body.error], [400, "jobs: the openings must be the same company's."]);
+    assert.deepEqual((await put({ job: id(nagpur), jobs: 'all', student: 'Aman', add: true })).body.error, 'jobs must be a list of at most 100 job ids.');
+    assert.deepEqual((await put({ job: id(nagpur), jobs: ['x'], student: 'Aman', add: true })).body.error, 'jobs must be job ids.');
+    assert.deepEqual(await callsAt(nagpur), [['Kabir', 'cv-shared']], 'refused: nothing saved');
+
+    // The Review board: the role's number once per student, with its openings (where it was found first); another
+    // course's, and the one added another day, are numbers of their own; the email not given out yet: once.
+    const review = await (await fetch(`${base}/review?days=1`)).json();
+    const mine = review.rows.filter((r) => r.openings.some((o) => jobs.some((job) => id(job) === String(o.id))));
+    const line = (r) => `${r.value} ${r.student || '-'} @ ${r.openings.map((o) => o.cities.join('/')).join(', ')}`;
+    assert.deepEqual(mine.map(line).sort(), [
+      '94000 00001 Kabir @ Nagpur, Delhi, Pune',
+      '94000 00001 Riya @ Delhi',
+      '94000 00001 Sana @ Indore',
+      '94000 00001 kabir @ Pune',
+      'hr@fresh.in - @ Mumbai, Chennai',
+    ]);
+    const rowOf = (student, city) => mine.find((r) => r.student === student && r.openings[0].cities[0] === city);
+    const g = rowOf('Kabir', 'Nagpur');
+    assert.deepEqual(
+      [g.job.id, g.openings.map((o) => o.id), g.found.source, g.found.by.email, g.given.student, g.feedback.status, g.now.status, g.withStudents],
+      [id(nagpur), [id(nagpur), id(delhi), id(pune)], 'team', 'finder@example.com', 'Kabir', 'cv-shared', 'cv-shared', 2],
+    );
+    const r = rowOf('Riya', 'Delhi');
+    assert.deepEqual([r.contact, r.job.id, r.found.by.email, r.feedback.status, r.withStudents], [g.contact, id(delhi), 'finder@example.com', 'dnp', 2], 'the same number');
+    const s = rowOf('kabir', 'Pune');
+    assert.deepEqual([s.job.id, s.found.source, s.contact === g.contact], [id(science), 'copy', false]);
+    const l = rowOf('Sana', 'Indore');
+    assert.deepEqual([l.found.source, l.added, l.contact === g.contact], ['copy', null, false]);
+    const f = rowOf('', 'Mumbai');
+    assert.deepEqual([f.found.by.email, f.added.by.email, f.given, f.withStudents], ['finder@example.com', 'finder@example.com', null, 0]);
+  } finally {
+    await Job.deleteMany({ _id: { $in: jobs.map((job) => job._id) } });
+    await Activity.deleteMany({ 'job.id': { $in: jobs.map((job) => job._id) } });
+    await ContactOutcome.deleteMany({ job: { $in: jobs.map((job) => job._id) } });
+  }
+});
+
 test('Found by: needed when HR contact details are added or changed, one of the list; notes and students alone need none', async () => {
   const job = await Job.create({ fingerprint: 'found-by-1', title: 'Found By Analyst', company: 'Source Co', course: 'data-analyst', firstSeenAt: new Date(), lastSeenAt: new Date(), sourceKeys: ['FB:1'], primaryPlatform: 'Naukri', platforms: ['Naukri'] });
   const put = (body) => fetch(`${base}/jobs/${job._id}/follow-up`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

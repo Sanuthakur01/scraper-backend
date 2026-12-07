@@ -11,6 +11,7 @@ import { contactView, findPhoneOwner, FOUND_BY_REQUIRED, HR_SOURCES, parseFollow
 import { ContactOutcome, Job, NonFilteredJob } from '../models.js';
 import { shownCities } from '../normalize.js';
 import { contactKey, parseOutcomeInput, REMARKS, remarkLabel } from '../outcomes.js';
+import { alreadyGiven, alreadyGivenText } from '../alreadyGiven.js';
 import { POINTS, pointsOf } from '../points.js';
 import { reveal } from './privacy.js';
 
@@ -594,9 +595,18 @@ const RUN = {
       !body.remove && student && !theirs && `give it to ${student}`,
       'status' in body && (body.status ? `add the remark "${remarkLabel(field, body.status, parsed.value.note)}"${student && theirs ? ` to ${student}'s call` : ''}` : `clear ${student ? `${student}'s` : 'its'} remarks`),
     ].filter(Boolean);
-    const summary = `${value} (${job.title}${job.company ? ` at ${job.company}` : ''}): ${parts.join('; ')}`;
+    // A student who has it already at another opening: the card says so, and confirming it gives it to them again.
+    const given = !body.remove && student && !theirs ? await alreadyGiven({ field, key: contactKey(field, value), student, exceptJobs: [job._id] }) : null;
+    const warning = given ? alreadyGivenText(field, given) : '';
+    if (given) body.again = true;
+    const summary = `${value} (${job.title}${job.company ? ` at ${job.company}` : ''}): ${parts.join('; ')}${warning ? `. Note: ${warning}` : ''}`;
     ctx.actions.push({ type: 'set-follow-up', summary, payload: body });
-    return { proposed: true, summary, next: 'Tell the person to check the card and click Confirm. Nothing is saved until they do.' };
+    return {
+      proposed: true,
+      summary,
+      ...(warning ? { warning } : {}),
+      next: `${warning ? 'Tell the person this student already has it (see warning). ' : ''}Tell the person to check the card and click Confirm. Nothing is saved until they do.`,
+    };
   },
 };
 

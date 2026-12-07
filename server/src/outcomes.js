@@ -20,6 +20,7 @@ export const REMARKS = {
 };
 export const STUDENT_LIMIT = 60; // as for the students of a job (api/followUp.js)
 export const NOTE_LIMIT = 300; // an "Others" remark
+export const OPENINGS_LIMIT = 100; // the openings one change is made at (jobs)
 
 const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 const clip = (text) => (text.length > 40 ? `${text.slice(0, 40)}…` : text);
@@ -55,17 +56,31 @@ export function remarkOf(label) {
 //                                                                     number's own remark while no student has it
 // A number can go to several students, each with a remark of their own. As the report sent before that: a
 // student alone is "give", and a remark without a student is the only student's (studentSent: false).
-// Returns { value: { job, field, value, key, student, studentSent, add?, remove?, status?, note? } } or { error }.
+// Also, with any of those:
+//   jobs: [job ids]   the same number at the same company's other openings (Assign numbers and the Review board
+//                     show them as one row): the change is made at each of them too (`job` is always one of them)
+//   again: true       give a student a number they already have at another opening (without it: refused, so the
+//                     page can ask first)
+// Returns { value: { job, jobs, field, value, key, student, studentSent, again, add?, remove?, status?, note? } }
+// (jobs: `job` first, each once) or { error }.
+const JOB_ID = /^[a-f\d]{24}$/i;
 export function parseOutcomeInput(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Send the details as JSON.' };
   const job = String(body.job ?? '');
-  if (!/^[a-f\d]{24}$/i.test(job)) return { error: 'job must be a job id.' };
+  if (!JOB_ID.test(job)) return { error: 'job must be a job id.' };
+  let jobs = [job];
+  if (body.jobs !== undefined) {
+    if (!Array.isArray(body.jobs) || body.jobs.length > OPENINGS_LIMIT) return { error: `jobs must be a list of at most ${OPENINGS_LIMIT} job ids.` };
+    const ids = body.jobs.map((id) => String(id ?? ''));
+    if (!ids.every((id) => JOB_ID.test(id))) return { error: 'jobs must be job ids.' };
+    jobs = [...new Map([job, ...ids].map((id) => [id.toLowerCase(), id])).values()];
+  }
   if (body.field !== 'phone' && body.field !== 'email') return { error: 'field must be phone or email.' };
   const value = clean(body.value);
   if (!value || value.length > 120) return { error: 'value must be the phone number or email.' };
   const student = clean(body.student);
   if (student.length > STUDENT_LIMIT) return { error: `Assigned to: "${clip(student)}" is too long for a name (at most ${STUDENT_LIMIT} characters).` };
-  const out = { job, field: body.field, value, key: contactKey(body.field, value), student, studentSent: 'student' in body };
+  const out = { job, jobs, field: body.field, value, key: contactKey(body.field, value), student, studentSent: 'student' in body, again: body.again === true };
 
   if (body.remove === true) return student ? { value: { ...out, remove: true } } : { error: 'Say which student to take it back from.' };
   if ('status' in body) {

@@ -224,6 +224,16 @@ export function companyKey(name) {
   return key;
 }
 
+// Company names that hide the company ("Confidential", "Undisclosed Company"), as companyKey gives them: not one
+// company (a recruiter posts for several clients that way), so each such job is a company of its own, as is a job
+// with no company name. The dashboard's lib/performance.ts has the same list.
+export const HIDDEN_COMPANY_KEYS = new Set(['', 'confidential', 'confidentiel', 'undisclosed', 'undisclosed company', 'not disclosed', 'company confidential']);
+// The company a job ({ id | _id, company }) is counted under: its companyKey, or the job itself for a hidden name.
+export function companyGroupOf(job) {
+  const key = companyKey(job.company);
+  return HIDDEN_COMPANY_KEYS.has(key) ? `job:${String(job.id ?? job._id)}` : key;
+}
+
 // Order-insensitive: "Data Analyst (SQL, Power BI)" and "Power BI / SQL Data Analyst" give the same key.
 export function titleKey(title) {
   const withoutYears = String(title ?? '').replace(

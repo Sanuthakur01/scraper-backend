@@ -9,7 +9,8 @@ import { contactChanges, overallAction } from '../activity.js';
 import { contactKey, parseOutcomeInput, remarkChange, remarkHistory, remarkOf, REMARKS, studentChange } from '../outcomes.js';
 import { POINTS } from '../points.js';
 import { requirePermission } from '../auth.js';
-import { HIDDEN_CITIES, SKILL_NAMES, companyKey, phoneKey } from '../normalize.js';
+import { HIDDEN_CITIES, SKILL_NAMES, companyGroupOf, companyKey, phoneKey, shownCities } from '../normalize.js';
+import { alreadyGiven, alreadyGivenText } from '../alreadyGiven.js';
 import { hiringPartners } from '../companies.js';
 import { skillGaps, skillPlan } from '../skillGaps.js';
 import { contactView, findPhoneOwner, FOUND_BY_REQUIRED, jobRow, manualRecord, MAX_STUDENTS, mergeEdit, parseFollowUpInput, PHONE_EXISTS, phoneKeysOf, sameCompanyValues } from './followUp.js';
@@ -983,7 +984,8 @@ const MAX_PERFORMANCE_ROWS = 20_000;
 
 // The numbers and emails added to jobs in a range (from the activity record), newest first, as GET /performance
 // sends them: at most MAX_PERFORMANCE_ROWS (truncated: there were more); keep: only the rows it passes (looked at
-// before their follow-ups are read).
+// before their follow-ups are read). Each with its job's cities (none for a job removed since), for Assign numbers'
+// rows of one number at a company's openings.
 async function contactRows(range, keep = () => true) {
   const rows = await Activity.aggregate([
       { $match: { at: { $gte: range.start, $lt: range.end } } },
@@ -1008,10 +1010,12 @@ async function contactRows(range, keep = () => true) {
     ]);
   const shown = rows.slice(0, MAX_PERFORMANCE_ROWS).filter(keep);
   const jobIds = [...new Map(shown.map((r) => [String(r.job.id), r.job.id])).values()];
-  const [outcomeDocs, sourceRecords] = await Promise.all([
+  const [outcomeDocs, sourceRecords, jobDocs] = await Promise.all([
     ContactOutcome.find({ job: { $in: jobIds.map(String) } }).sort({ _id: 1 }).lean(),
     Activity.find({ 'job.id': { $in: jobIds }, at: { $lt: range.end }, 'changes.field': 'foundBy' }, { at: 1, 'job.id': 1, changes: 1 }).sort({ at: 1, _id: 1 }).lean(),
+    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { cities: 1 }).lean())),
   ]);
+  const citiesOf = new Map(jobDocs.flat().map((job) => [String(job._id), shownCities(job.cities)]));
   // Each number/email's follow-ups (the students it was given to, how each call went; the first given first):
   // the same for every row of it.
   const outcomesOf = new Map();
@@ -1034,7 +1038,15 @@ async function contactRows(range, keep = () => true) {
     rows: shown.map((row) => {
       const key = contactKey(row.field, row.value);
       const outcomes = outcomesOf.get(`${row.job.id}|${row.field}|${key}`) ?? [];
-      return { ...row, key, companyKey: companyKey(row.job.company), outcomes, outcome: firstOutcome(outcomes), foundBy: foundByOf(row) };
+      return {
+        ...row,
+        key,
+        companyKey: companyKey(row.job.company),
+        cities: citiesOf.get(String(row.job.id)) ?? [],
+        outcomes,
+        outcome: firstOutcome(outcomes),
+        foundBy: foundByOf(row),
+      };
     }),
     truncated: rows.length > MAX_PERFORMANCE_ROWS,
   };
@@ -1130,7 +1142,16 @@ router.get('/performance', requirePermission('view'), wrap(async (req, res) => {
 // the student's follow-up now; and how many students have the number now. The dashboard counts, groups and
 // filters these. A remark recorded before a number could go to several students names no student: it was the
 // call of whoever had the number then. Signed-in people only.
+// One number is one row per student even when it is at several openings: the same number at the same company's
+// openings for a course, added to them on the same IST day (a role posted city by city, the number copied to each)
+// is one number, given out once (a number at a company hiring again later is a number of its own). Its row has the
+// openings (`openings`, each with its cities; `job` is the first: where the number was found if it is one of
+// them, else the oldest), its finder (whoever found it at any of them), the latest time it was given, the
+// feedback (a CV shared at any of them, else the latest), the students with it at any of them, and `contact`: the
+// number's id, shared by its rows.
 const MAX_REVIEW_ROWS = 5_000;
+const istDayOf = (at) => (at ? istDate(new Date(at)) : ''); // '': not known
+const FOUND_RANK = { team: 0, post: 1, copy: 2, earlier: 3 }; // which opening's "found" a number's row shows
 const latestIn = (row) => Math.max(+(row.added?.at ?? 0), row.given?.inPeriod ? +row.given.at : 0, +(row.feedback?.at ?? 0));
 
 router.get('/review', requirePermission('view'), wrap(async (req, res) => {
@@ -1150,15 +1171,17 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
       .sort({ at: 1, _id: 1 })
       .lean(),
     ContactOutcome.find({ job: { $in: jobIds } }).lean(),
-    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { foundPhones: 1, foundEmails: 1 }).lean())),
+    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { foundPhones: 1, foundEmails: 1, cities: 1 }).lean())),
   ]);
 
-  // Each number's story as it happened: who added it, the students it is with, and each student's call (when
-  // they were last given it, and the feedback recorded in the period).
+  // Each number's story at each job as it happened: who added it (and when first), the students it is with, and
+  // each student's call (when they were last given it, and the feedback recorded in the period).
   const contacts = new Map();
   const contactFor = (entry, field, value) => {
     const id = contactOf(entry.job.id, field, value);
-    if (!contacts.has(id)) contacts.set(id, { id, job: entry.job, field, value, finder: null, copied: false, added: null, students: new Map(), calls: new Map() });
+    if (!contacts.has(id)) {
+      contacts.set(id, { id, job: entry.job, field, value, finder: null, copied: false, firstAdded: null, added: null, students: new Map(), calls: new Map() });
+    }
     return contacts.get(id);
   };
   const callOf = (contact, student) => {
@@ -1174,6 +1197,7 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
         // from the same company's other job (known).
         for (const value of change.added ?? []) {
           const contact = contactFor(entry, change.field, value);
+          contact.firstAdded ??= entry.at;
           if (!contact.finder && !contact.copied) {
             if (change.known?.includes(value)) contact.copied = true;
             else contact.finder = by;
@@ -1204,47 +1228,100 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
     posts.flat().flatMap((job) => [...(job.foundPhones ?? []).map((v) => contactOf(job._id, 'phone', v)), ...(job.foundEmails ?? []).map((v) => contactOf(job._id, 'email', v))]),
   );
   const outcomeOf = new Map(outcomes.map((o) => [`${o.job}|${o.field}|${o.key}|${(o.student ?? '').toLowerCase()}`, o]));
-  const withStudents = new Map();
-  for (const o of outcomes) if (o.student) withStudents.set(`${o.job}|${o.field}|${o.key}`, (withStudents.get(`${o.job}|${o.field}|${o.key}`) ?? 0) + 1);
+  const studentsOf = new Map(); // job|field|key -> the students with it now (lower case)
+  for (const o of outcomes) {
+    if (!o.student) continue;
+    const id = `${o.job}|${o.field}|${o.key}`;
+    if (!studentsOf.has(id)) studentsOf.set(id, new Set());
+    studentsOf.get(id).add(o.student.toLowerCase());
+  }
+  const citiesOf = new Map(posts.flat().map((job) => [String(job._id), shownCities(job.cities)]));
+  const foundOf = (contact) =>
+    contact.finder ? { source: 'team', by: contact.finder } : { source: contact.copied ? 'copy' : inPost.has(contact.id) ? 'post' : 'earlier', by: null };
 
-  const rows = [];
+  // The numbers, each at one or more openings (see above): where it was found, and the students with it.
+  const numbers = new Map();
+  for (const contact of contacts.values()) {
+    contact.number = [
+      companyGroupOf(contact.job),
+      contact.job.course ?? '',
+      contact.field,
+      contactKey(contact.field, contact.value),
+      istDayOf(contact.firstAdded),
+    ].join('|');
+    const found = foundOf(contact);
+    const number = numbers.get(contact.number) ?? { found, lead: contact, students: new Set() };
+    if (FOUND_RANK[found.source] < FOUND_RANK[number.found.source]) Object.assign(number, { found, lead: contact });
+    for (const name of studentsOf.get(contact.id) ?? []) number.students.add(name);
+    numbers.set(contact.number, number);
+  }
+
+  // Each student's call at each opening, then one row per number and student.
+  const calls = [];
   for (const contact of contacts.values()) {
     const { id, set, title, company, course } = contact.job;
-    const base = {
-      contact: contact.id,
-      job: { id, set, title, company, course },
-      field: contact.field,
-      value: contact.value,
-      key: contactKey(contact.field, contact.value),
-      found: contact.finder
-        ? { source: 'team', by: contact.finder }
-        : { source: contact.copied ? 'copy' : inPost.has(contact.id) ? 'post' : 'earlier', by: null },
-      added: contact.added,
-      withStudents: withStudents.get(contact.id) ?? 0,
-    };
-    const row = (call) => {
-      const o = outcomeOf.get(`${contact.id}|${call.student.toLowerCase()}`);
+    const call = (c) => {
+      const o = outcomeOf.get(`${contact.id}|${c.student.toLowerCase()}`);
       return {
-        ...base,
-        id: `${contact.id}|${call.student.toLowerCase()}`,
-        student: call.student,
-        given: call.given && { ...call.given, inPeriod: inPeriod(call.given.at) },
-        feedback: call.feedback && {
-          at: call.feedback.at,
-          by: call.feedback.by,
-          label: call.feedback.label,
-          status: call.feedback.status,
-          note: call.feedback.note,
-          hours: call.feedback.givenAt ? (call.feedback.at - call.feedback.givenAt) / 3_600_000 : null,
+        contact,
+        job: { id, set, title, company, course },
+        student: c.student,
+        added: contact.added,
+        given: c.given && { ...c.given, inPeriod: inPeriod(c.given.at) },
+        feedback: c.feedback && {
+          at: c.feedback.at,
+          by: c.feedback.by,
+          label: c.feedback.label,
+          status: c.feedback.status,
+          note: c.feedback.note,
+          hours: c.feedback.givenAt ? (c.feedback.at - c.feedback.givenAt) / 3_600_000 : null,
         },
         now: o ? { student: o.student ?? '', status: o.status ?? '', note: o.note ?? '', history: outcomeView(o).history } : null,
       };
     };
-    const calls = [...contact.calls.values()].filter((call) => (call.given && inPeriod(call.given.at)) || call.feedback);
-    rows.push(...calls.map(row));
-    // Added in the period and no student has it now: still to give out.
-    if (contact.added && !base.withStudents && !calls.some((call) => !call.student)) rows.push(row({ student: '', given: null, feedback: null }));
+    const inView = [...contact.calls.values()].filter((c) => (c.given && inPeriod(c.given.at)) || c.feedback);
+    calls.push(...inView.map(call));
+    // Added in the period and no student has the number now (at any of its openings): still to give out.
+    if (contact.added && !numbers.get(contact.number).students.size && !inView.some((c) => !c.student)) calls.push(call({ student: '', given: null, feedback: null }));
   }
+  const byRow = new Map();
+  for (const c of calls) {
+    const id = `${c.contact.number}|${c.student.toLowerCase()}`;
+    if (!byRow.has(id)) byRow.set(id, []);
+    byRow.get(id).push(c);
+  }
+  const latestOf = (list, time) => list.reduce((best, c) => (!best || time(c) > time(best) ? c : best), null);
+  const placeOf = (c) => citiesOf.get(String(c.job.id))?.[0] ?? c.job.title ?? '';
+  const rows = [...byRow].map(([id, list]) => {
+    const number = numbers.get(list[0].contact.number);
+    const rank = (c) => FOUND_RANK[foundOf(c.contact).source];
+    const lead = list.find((c) => c.contact === number.lead) ?? list.reduce((best, c) => (rank(c) < rank(best) ? c : best));
+    const fed = list.filter((c) => c.feedback);
+    const feedback = latestOf(fed.filter((c) => c.feedback.status === 'cv-shared'), (c) => +c.feedback.at) ?? latestOf(fed, (c) => +c.feedback.at);
+    const given = latestOf(list.filter((c) => c.given), (c) => +c.given.at);
+    const remarked = latestOf(list.filter((c) => c.now?.status), (c) => +new Date(c.now.history.at(-1)?.at ?? 0));
+    // The follow-up now: the one the feedback shown is from, else the latest remarked, given, … (null: the student
+    // has the number at none of the openings any more).
+    const now = [feedback, remarked, given, lead, ...list].find((c) => c?.now)?.now ?? null;
+    const added = list.map((c) => c.added).filter(Boolean).reduce((first, a) => (!first || a.at < first.at ? a : first), null);
+    const others = list.filter((c) => c !== lead).sort((a, b) => placeOf(a).localeCompare(placeOf(b)));
+    return {
+      id,
+      contact: lead.contact.number,
+      student: lead.student,
+      withStudents: number.students.size,
+      job: lead.job,
+      openings: [lead, ...others].map((c) => ({ ...c.job, cities: citiesOf.get(String(c.job.id)) ?? [] })),
+      field: lead.contact.field,
+      value: lead.contact.value,
+      key: contactKey(lead.contact.field, lead.contact.value),
+      found: number.found,
+      added,
+      given: given?.given ?? null,
+      feedback: feedback?.feedback ?? null,
+      now,
+    };
+  });
   // The latest first: when it was added, given out or called in the period.
   rows.sort((a, b) => latestIn(b) - latestIn(a));
   res.json({
@@ -1615,89 +1692,146 @@ async function knownStudents() {
   return [...names.values()].sort((a, b) => a.localeCompare(b)).slice(0, 2000);
 }
 
-// One number or email's follow-up with one student, from the performance report or the Assign page (see
-// parseOutcomeInput): give it to a student, take it back, or record how their call went. A number can go to
-// several students, each with a remark of their own. A student given any of a job's numbers/emails is on the
-// job's "Assigned to" list, and leaves it when none is theirs any more. Recorded in the activity record under
-// the person's email, like any change. Answers with the number's follow-ups now and the job's list.
-router.put('/outcomes', requirePermission('record-outcomes'), express.json({ limit: '4kb' }), wrap(async (req, res) => {
+// The jobs a follow-up is saved at, in the order of ids, each { id (lower case), job, model, ref (as the activity
+// record names a job) }: a kept or a left-out job, or one removed since (e.g. a non-filtered job whose opening turned
+// up among the kept jobs, which took its HR details): its numbers still get students and remarks ("Expired"), under
+// the job as the activity record last named it (model null: only its "Assigned to" list went with it). A job the
+// record never named isn't there.
+async function followUpJobs(ids) {
+  const fields = { manual: 1, title: 1, company: 1, course: 1 };
+  const found = new Map();
+  for (const [model, set] of [[Job, 'filtered'], [NonFilteredJob, 'nonfiltered']]) {
+    const missing = ids.filter((id) => !found.has(id.toLowerCase()));
+    if (!missing.length) break;
+    for (const job of await model.find({ _id: { $in: missing } }, fields).lean()) {
+      found.set(String(job._id), { id: String(job._id), job, model, ref: { id: job._id, set, title: job.title, company: job.company, course: job.course } });
+    }
+  }
+  for (const id of ids.filter((id) => !found.has(id.toLowerCase()))) {
+    const gone = (await Activity.findOne({ 'job.id': id }, { job: 1 }).sort({ at: -1, _id: -1 }).lean())?.job ?? null;
+    if (!gone?.id) continue;
+    const job = { _id: gone.id, title: gone.title, company: gone.company, course: gone.course };
+    found.set(id.toLowerCase(), { id: id.toLowerCase(), job, model: null, ref: { id: gone.id, set: gone.set, title: gone.title, company: gone.company, course: gone.course } });
+  }
+  return ids.map((id) => found.get(id.toLowerCase())).filter(Boolean);
+}
+
+// One number or email's follow-up with one student, from the performance report, the Assign page or the Review
+// board (see parseOutcomeInput): give it to a student, take it back, or record how their call went. A number can
+// go to several students, each with a remark of their own. Sent with the same number's other openings at the
+// company (jobs: those pages show them as one row), the change is made at each: a remark on a student's call at
+// the openings where they have it (at all of them, given to them first, when they have it at none), and nothing
+// is saved if one of them can't take it. A student given any of a job's numbers/emails is on the job's "Assigned
+// to" list, and leaves it when none is theirs any more. A student who already has the number at another opening is
+// only given it again when that is asked for (again: true); else 409, code 'already-has', saying where. Recorded in
+// the activity record under the person's email, like any change, one record per job. Answers with the number's
+// follow-ups now and the job's list (with jobs: also each opening's, by id).
+router.put('/outcomes', requirePermission('record-outcomes'), express.json({ limit: '8kb' }), wrap(async (req, res) => {
   const input = parseOutcomeInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
-  const { job: jobId, field, value, key, remove } = input.value;
+  const { field, value, key, remove } = input.value;
   const remarking = 'status' in input.value;
-  const fields = { manual: 1, title: 1, company: 1, course: 1 };
-  let model = Job;
-  let job = await Job.findById(jobId, fields).lean();
-  if (!job) {
-    model = NonFilteredJob;
-    job = await NonFilteredJob.findById(jobId, fields).lean();
-  }
-  // A job removed since (e.g. a non-filtered job whose opening turned up among the kept jobs, which took its HR
-  // details): its numbers still get students and remarks ("Expired"), under the job as the activity record last
-  // named it. Only its "Assigned to" list went with it. A job the record never named is not found.
-  let gone = null;
-  if (!job) {
-    gone = (await Activity.findOne({ 'job.id': jobId }, { job: 1 }).sort({ at: -1, _id: -1 }).lean())?.job ?? null;
-    if (!gone?.id) return res.status(404).json({ error: JOB_GONE });
-    model = null;
-    job = { _id: gone.id, title: gone.title, company: gone.company, course: gone.course };
-  }
-  const jobRef = { id: job._id, set: gone ? gone.set : model === Job ? 'filtered' : 'nonfiltered', title: job.title, company: job.company, course: job.course };
+  const openings = await followUpJobs(input.value.jobs);
+  const lead = openings[0];
+  if (lead?.id !== input.value.job.toLowerCase()) return res.status(404).json({ error: JOB_GONE });
+  const company = companyGroupOf(lead.ref);
+  if (openings.some((o) => companyGroupOf(o.ref) !== company)) return res.status(400).json({ error: "jobs: the openings must be the same company's." });
 
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
-  const docs = await ContactOutcome.find({ job: job._id, field, key }).sort({ _id: 1 }).lean();
-  const named = docs.filter((d) => d.student);
-  const loose = docs.find((d) => !d.student) ?? null; // a remark made before anyone was given it
-  // Whose follow-up: the student sent; a remark sent without one (as the report did before a number could go
-  // to several students) is the only student's, else the number's own.
-  const student = !input.value.studentSent && remarking && named.length === 1 ? named[0].student : input.value.student;
-  const mine = student ? (named.find((d) => same(d.student, student)) ?? null) : loose;
-  // The first student given it takes over a remark made before anyone was given it.
-  const takeOver = student && !remove && !mine && !named.length ? loose : null;
-
-  const before = named.map((d) => d.student);
-  const after = remove ? before.filter((s) => !same(s, student)) : student && !mine ? [...before, student] : before;
-  const kept = mine ?? takeOver;
-  const was = { status: kept?.status ?? '', note: kept?.note ?? '' };
-  const next = remove ? { status: '', note: '' } : remarking ? { status: input.value.status, note: input.value.note } : was;
-
-  // The job's "Assigned to" list: the student on it; one taken back leaves it unless another of the job's
-  // numbers/emails is still theirs. A job removed since has none.
-  const students = job.manual?.assignedTo ?? [];
-  let nextStudents = students;
-  if (model && student && !remove && !students.some((s) => same(s, student))) nextStudents = [...students, student];
-  if (model && remove && mine) {
-    const stillGiven = await ContactOutcome.exists({ job: job._id, _id: { $ne: mine._id }, student: new RegExp(`^${escapeRegex(student)}$`, 'i') });
-    if (!stillGiven) nextStudents = nextStudents.filter((s) => !same(s, student));
-  }
-  if (nextStudents.length > MAX_STUDENTS && nextStudents.length > students.length) {
-    return res.status(400).json({ error: `Assigned to: this job already has ${MAX_STUDENTS} students.` });
+  const allDocs = await ContactOutcome.find({ job: { $in: openings.map((o) => o.job._id) }, field, key }).sort({ _id: 1 }).lean();
+  const docsOf = (o) => allDocs.filter((d) => String(d.job) === o.id);
+  // A remark on a student's call goes on the openings where they have the number (at none: all, given first).
+  let targets = openings;
+  if (remarking && input.value.student && openings.length > 1) {
+    const theirs = openings.filter((o) => docsOf(o).some((d) => d.student && same(d.student, input.value.student)));
+    if (theirs.length) targets = theirs;
   }
 
-  // Recorded with the student's name as it is stored (as first given), whatever case it was sent in.
-  const name = mine?.student ?? student;
-  // A remark sent is always a change (added to the ones before, even the same one again); taken back, the
-  // student's remarks go.
-  const changes = [...studentChange(field, value, before, after), ...(remarking || remove ? remarkChange(field, value, name, was, next) : [])];
-  const added = nextStudents.filter((s) => !students.includes(s));
-  const removed = students.filter((s) => !nextStudents.includes(s));
-  if (added.length || removed.length) {
-    changes.push({ field: 'assignedTo', change: !students.length ? 'added' : !nextStudents.length ? 'removed' : 'edited', before: students, after: nextStudents, added, removed });
-  }
-  const answer = async (assignedTo) => {
-    const outcomes = (await ContactOutcome.find({ job: job._id, field, key }).sort({ _id: 1 }).lean()).map(outcomeView);
-    return { outcomes, outcome: firstOutcome(outcomes), assignedTo };
-  };
-  if (!changes.length) return res.json(await answer(students));
+  // What changes at each opening, all checked before anything is saved.
+  const plans = [];
+  for (const o of targets) {
+    const docs = docsOf(o);
+    const named = docs.filter((d) => d.student);
+    const loose = docs.find((d) => !d.student) ?? null; // a remark made before anyone was given it
+    // Whose follow-up: the student sent; a remark sent without one (as the report did before a number could go
+    // to several students) is the only student's, else the number's own.
+    const student = !input.value.studentSent && remarking && named.length === 1 ? named[0].student : input.value.student;
+    const mine = student ? (named.find((d) => same(d.student, student)) ?? null) : loose;
+    // The first student given it takes over a remark made before anyone was given it.
+    const takeOver = student && !remove && !mine && !named.length ? loose : null;
 
-  // As for HR details: the record first, so nothing changes without one; removed again if the save fails.
+    const before = named.map((d) => d.student);
+    const after = remove ? before.filter((s) => !same(s, student)) : student && !mine ? [...before, student] : before;
+    const kept = mine ?? takeOver;
+    const was = { status: kept?.status ?? '', note: kept?.note ?? '' };
+    const next = remove ? { status: '', note: '' } : remarking ? { status: input.value.status, note: input.value.note } : was;
+
+    // The job's "Assigned to" list: the student on it; one taken back leaves it unless another of the job's
+    // numbers/emails is still theirs. A job removed since has none.
+    const students = o.job.manual?.assignedTo ?? [];
+    let nextStudents = students;
+    if (o.model && student && !remove && !students.some((s) => same(s, student))) nextStudents = [...students, student];
+    if (o.model && remove && mine) {
+      const stillGiven = await ContactOutcome.exists({ job: o.job._id, _id: { $ne: mine._id }, student: new RegExp(`^${escapeRegex(student)}$`, 'i') });
+      if (!stillGiven) nextStudents = nextStudents.filter((s) => !same(s, student));
+    }
+    if (nextStudents.length > MAX_STUDENTS && nextStudents.length > students.length) {
+      const which = openings.length > 1 ? `the opening "${o.job.title || 'without a title'}"` : 'this job';
+      return res.status(400).json({ error: `Assigned to: ${which} already has ${MAX_STUDENTS} students.` });
+    }
+
+    // Recorded with the student's name as it is stored (as first given), whatever case it was sent in.
+    const name = mine?.student ?? student;
+    // A remark sent is always a change (added to the ones before, even the same one again); taken back, the
+    // student's remarks go.
+    const changes = [...studentChange(field, value, before, after), ...(remarking || remove ? remarkChange(field, value, name, was, next) : [])];
+    const added = nextStudents.filter((s) => !students.includes(s));
+    const removed = students.filter((s) => !nextStudents.includes(s));
+    if (added.length || removed.length) {
+      changes.push({ field: 'assignedTo', change: !students.length ? 'added' : !nextStudents.length ? 'removed' : 'edited', before: students, after: nextStudents, added, removed });
+    }
+    plans.push({ o, student, name, mine, loose, takeOver, kept, next, nextStudents, added, removed, changes, gives: Boolean(student && !remove && !mine) });
+  }
+
+  // Given to a student who has it already at another opening (not one of these): only when asked for again.
+  const giving = plans.find((p) => p.gives && p.changes.length);
+  if (giving && !input.value.again) {
+    const given = await alreadyGiven({ field, key, student: giving.student, exceptJobs: openings.map((o) => o.job._id) });
+    if (given) return res.status(409).json({ error: alreadyGivenText(field, given), code: 'already-has', student: given.student, already: given.jobs });
+  }
+
+  const assignedTo = new Map(openings.map((o) => [o.id, o.job.manual?.assignedTo ?? []]));
   const now = new Date();
+  for (const plan of plans) {
+    if (!plan.changes.length) continue;
+    await saveOutcome(req, plan, { field, value, key, remarking, remove, now });
+    assignedTo.set(plan.o.id, plan.nextStudents);
+  }
+  const answerOf = async (o) => {
+    const outcomes = (await ContactOutcome.find({ job: o.job._id, field, key }).sort({ _id: 1 }).lean()).map(outcomeView);
+    return { outcomes, outcome: firstOutcome(outcomes), assignedTo: assignedTo.get(o.id) };
+  };
+  const answer = await answerOf(lead);
+  if (req.body.jobs === undefined) return res.json(answer);
+  const jobs = {};
+  for (const o of openings) {
+    const { outcomes, assignedTo: list } = o === lead ? answer : await answerOf(o);
+    jobs[o.id] = { outcomes, assignedTo: list };
+  }
+  res.json({ ...answer, jobs });
+}));
+
+// One opening's planned follow-up change (PUT /outcomes), saved. As for HR details: the record first, so nothing
+// changes without one; removed again if the save fails.
+async function saveOutcome(req, plan, { field, value, key, remarking, remove, now }) {
+  const { o, student, name, mine, loose, takeOver, kept, next, added, removed, changes } = plan;
+  const { job, model } = o;
   const entry = await Activity.create({
     at: now,
     actor: req.person,
     ...(req.via ? { via: req.via } : {}),
     action: overallAction(changes),
-    job: jobRef,
+    job: o.ref,
     changes,
   });
   try {
@@ -1740,12 +1874,11 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
         await model.updateOne({ _id: job._id }, { $unset: { manual: 1 } });
       }
     }
-    res.json(await answer(nextStudents));
   } catch (err) {
     await Activity.deleteOne({ _id: entry._id }).catch((e) => console.error(`Could not remove activity ${entry._id}: ${e.message}`));
     throw err;
   }
-}));
+}
 
 // A job's stored typed-in details in manualRecord's form (to change only its students).
 const contactValue = (manual) => ({

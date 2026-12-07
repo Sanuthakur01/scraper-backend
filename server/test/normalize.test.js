@@ -4,6 +4,8 @@ import { classifyTitle } from '../src/classify.js';
 import { buildJob } from '../src/collector/buildJob.js';
 import { SOURCES } from '../src/config/sources.js';
 import {
+  companyGroupOf,
+  companyKey,
   experienceBand,
   extractContacts,
   extractSkills,
@@ -221,4 +223,13 @@ test("Production Support skills are found in postings, and not in other courses'
   }
   assert.ok(!extractSkills('Build a RAG pipeline over our knowledge base with LangChain').includes('Runbooks and SOPs'), 'a knowledge base is not a runbook');
   assert.deepEqual(extractSkills('Strong troubleshooting and debugging skills; automation a plus'), [], 'everyday words are not skills');
+});
+
+test('a company is one however it is spelled; a hidden name ("Confidential") or none is each job on its own', () => {
+  assert.equal(companyGroupOf({ id: 'a1', company: 'Fresh Hiring Pvt Ltd' }), companyGroupOf({ _id: 'b2', company: 'FRESH HIRING Private Limited' }));
+  assert.equal(companyGroupOf({ id: 'a1', company: 'Brightway Health' }), companyKey('Brightway Health'));
+  for (const company of ['Confidential', 'Undisclosed Company', 'company confidential', 'Not Disclosed', '', undefined]) {
+    assert.equal(companyGroupOf({ id: 'a1', company }), 'job:a1', String(company));
+  }
+  assert.equal(companyGroupOf({ _id: 'b2', company: 'Confidential' }), 'job:b2');
 });

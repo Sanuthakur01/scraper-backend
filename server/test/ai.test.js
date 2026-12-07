@@ -176,6 +176,32 @@ test('a proposed change waits for Confirm; then it is saved like on the dashboar
   const outcome = await ContactOutcome.findOne({ job: job1._id }).lean();
   assert.deepEqual([outcome.student, outcome.status], ['Kavya Rao', 'cv-shared']);
 
+  // The same number at Acme's opening in another city: Kavya has it already, so the card says where; confirmed, she
+  // is given it there too.
+  const other = await Job.create({
+    fingerprint: 'f-acme-2', title: 'Data Analyst 1', company: 'Acme Analytics', course: 'data-analyst', cities: ['Mumbai'],
+    firstSeenAt: new Date(), lastSeenAt: new Date(), sourceKeys: ['X:acme-2'], primaryPlatform: 'Naukri', platforms: ['Naukri'],
+    manual: { phone: '98450 12345', phoneKeys: ['9845012345'], updatedAt: new Date() },
+  });
+  try {
+    script = [
+      { tools: [{ name: 'show_contacts', args: { job_id: String(other._id) } }] },
+      { tools: [{ name: 'propose_follow_up', args: (m) => ({ job_id: String(other._id), contact: lastTool(m).shownToThePerson[0].phones[0], student: 'kavya rao' }) }] },
+      { text: (m) => lastTool(m).warning },
+    ];
+    const repeat = await ask('Give the Acme Mumbai number to Kavya Rao');
+    const card = repeat.done.message.actions[0];
+    assert.match(card.summary, /: give it to kavya rao\. Note: Kavya Rao already has this number \(Acme Analytics, Pune\)\.$/);
+    assert.equal(repeat.done.message.content, 'Kavya Rao already has this number (Acme Analytics, Pune).');
+    const confirmed = await json(`chat/conversations/${repeat.done.chatId}/actions/${card.id}`, { method: 'POST', body: JSON.stringify({ decision: 'confirm' }) });
+    assert.equal(confirmed.body.action.status, 'done');
+    assert.equal((await ContactOutcome.findOne({ job: other._id }).lean())?.student, 'kavya rao');
+  } finally {
+    await Job.deleteOne({ _id: other._id });
+    await ContactOutcome.deleteMany({ job: other._id });
+    await Activity.deleteMany({ 'job.id': other._id });
+  }
+
   script = [{ tools: [{ name: 'propose_hr_details', args: { job_id: String(job1._id), students: ['Neha'] } }] }, { text: 'Confirm?' }];
   const cancel = await ask('Give the Acme job to Neha too');
   const c = await json(`chat/conversations/${cancel.done.chatId}/actions/${cancel.done.message.actions[0].id}`, { method: 'POST', body: JSON.stringify({ decision: 'cancel' }) });
