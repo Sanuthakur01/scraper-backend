@@ -27,7 +27,7 @@ const split = (value) => String(value ?? '').split(/\s*,\s*/).filter(Boolean);
 const DAY_MS = 86_400_000;
 
 // Runs one of the API's routes in-process (same code, same checks, same numbers as the dashboard).
-export function callRoute(method, path, { query = {}, params = {}, body, person, via } = {}) {
+export function callRoute(method, path, { query = {}, params = {}, body, person, via, app } = {}) {
   const handler = routeHandlers.get(`${method} ${path}`);
   if (!handler) return Promise.reject(new Error(`No route ${method} ${path}`));
   const q = Object.fromEntries(Object.entries(query).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => [k, String(v)]));
@@ -49,7 +49,7 @@ export function callRoute(method, path, { query = {}, params = {}, body, person,
         resolve(data);
       },
     };
-    handler({ query: q, params, body, person, via }, res, (err) => reject(err ?? new Error('No answer')));
+    handler({ query: q, params, body, person, via, app }, res, (err) => reject(err ?? new Error('No answer')));
   });
 }
 
@@ -112,6 +112,8 @@ const jobBrief = (job) => ({
 
 // A job's HR contacts for a card (real values: the card goes only to the person's screen).
 const contactCard = (job) => ({
+  foundBy: job.contact?.foundBy ?? '',
+  primaryPlatform: job.primaryPlatform ?? '',
   id: job._id,
   title: job.title,
   company: job.company || '',
@@ -212,7 +214,7 @@ export const TOOLS = [
   tool('get_collection_status', 'The latest daily collection: when it ran, whether it worked, new jobs per site, and any searches that failed.'),
   tool(
     'propose_hr_details',
-    "Propose adding HR details to a job: phone numbers, emails, HR names, HR profile links, students, a note. Adding HR contact details (phones, emails, names, profile links) needs found_by: where the person found them; ask them if they didn't say. Nothing is saved until the person clicks Confirm on the card. Use stand-ins such as [phone 1] exactly as given.",
+    "Propose adding HR details to a job: phone numbers, emails, HR names, HR profile links, a note. Adding HR contact details (phones, emails, names, profile links) needs found_by: where the person found them; ask them if they didn't say. Nothing is saved until the person clicks Confirm on the card. Use stand-ins such as [phone 1] exactly as given.",
     {
       job_id: { type: 'string' },
       phones: { type: 'array', items: { type: 'string' } },
@@ -220,7 +222,6 @@ export const TOOLS = [
       hr_names: { type: 'array', items: { type: 'string' } },
       hr_profiles: { type: 'array', items: { type: 'string' } },
       found_by: { type: 'string', enum: Object.keys(HR_SOURCES), description: `Where the HR contact was found: ${Object.entries(HR_SOURCES).map(([id, label]) => `${id} = ${label}`).join('; ')}.` },
-      students: { type: 'array', items: { type: 'string' } },
       note: { type: 'string', description: "Added under the job's notes." },
     },
     ['job_id'],
@@ -231,9 +232,9 @@ export const TOOLS = [
     {
       job_id: { type: 'string' },
       contact: { type: 'string', description: 'The number or email, as its stand-in, e.g. [phone 2].' },
-      student: { type: 'string', description: "The student's name: given the number, or whose call the remark is about ('' with a remark: the number's own, while no student has it)." },
-      take_back: { type: 'boolean', description: 'true: take the number back from this student (their remarks go with it).' },
-      remark: { type: 'string', enum: ['', ...Object.keys(REMARKS)], description: `${Object.entries(REMARKS).map(([id, label]) => `${id} = ${label}`).join('; ')}. Added to the call's earlier remarks (they stay; the latest counts); '' clears them all.` },
+      student: { type: 'string', description: "The student's name: given the number, or whose call the remark is about. Assign first, then record a review separately." },
+      take_back: { type: 'boolean', description: 'true: take the number back from this student (their reviews stay in history).' },
+      remark: { type: 'string', enum: Object.keys(REMARKS), description: `${Object.entries(REMARKS).map(([id, label]) => `${id} = ${label}`).join('; ')}. Added to the call's earlier remarks (they stay; the latest counts).` },
       note: { type: 'string', description: 'The words of an "other" remark.' },
     },
     ['job_id', 'contact'],
@@ -375,6 +376,7 @@ const RUN = {
       followUps: outcomes.flatMap((row) =>
         row.outcomes.map((o) => ({
           contact: row.value,
+      foundBy: row.foundBy,
           student: o.student,
           remark: remarkLabel(row.field, o.status, o.note), // the latest
           remarks: (o.history ?? []).map((h) => remarkLabel(row.field, h.status, h.note)), // all, oldest first
@@ -502,6 +504,7 @@ const RUN = {
       course: row.job.course,
       field: row.field,
       contact: row.value,
+      foundBy: row.foundBy,
       student: row.outcomes.map((o) => o.student).filter(Boolean).join(', '),
       remark: row.outcomes
         .filter((o) => o.status)
@@ -545,6 +548,7 @@ const RUN = {
   },
 
   async propose_hr_details(args, ctx) {
+    if (args.students?.length) return { error: 'Assign a specific contact using propose_follow_up.' };
     const job = await findJob(args.job_id);
     const add = reveal(
       { phones: args.phones ?? [], emails: args.emails ?? [], hrNames: args.hr_names ?? [], hrProfiles: args.hr_profiles ?? [], students: args.students ?? [] },
@@ -590,6 +594,7 @@ const RUN = {
     if (parsed.error) return { error: parsed.error };
     // Whether the student has it already, for the words.
     const theirs = student && (await ContactOutcome.exists({ job: job._id, field, key: contactKey(field, value), student: new RegExp(`^${student.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }));
+    if ('status' in body && !theirs) return { error: 'Assign the contact to the student first. Record the review after confirmation.' };
     const parts = [
       body.remove && `take it back from ${student}`,
       !body.remove && student && !theirs && `give it to ${student}`,
@@ -645,12 +650,12 @@ export async function runTool(call, ctx) {
 }
 
 // Does a confirmed change (the same routes as the dashboard, recorded in the activity record as via IJF AI).
-export async function doAction(action, person) {
+export async function doAction(action, person, app) {
   if (action.type === 'add-hr-details') {
     const job = await findJob(action.payload.jobId);
     const body = hrDetailsBody(job, action.payload.add, action.payload.note, action.payload.foundBy);
     return callRoute('PUT', '/jobs/:id/follow-up', { params: { id: action.payload.jobId }, body, person, via: 'ai' });
   }
-  if (action.type === 'set-follow-up') return callRoute('PUT', '/outcomes', { body: action.payload, person, via: 'ai' });
+  if (action.type === 'set-follow-up') return callRoute('PUT', '/outcomes', { body: action.payload, person, via: 'ai', app });
   throw new Error('Unknown change.');
 }

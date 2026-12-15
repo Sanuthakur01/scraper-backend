@@ -50,7 +50,7 @@ const shownMessage = (m) => ({
 
 // ---------- asking ----------
 
-router.post('/chat', requirePermission('view'), express.json({ limit: '32kb' }), wrap(async (req, res) => {
+router.post('/chat', requirePermission('all-sections'), express.json({ limit: '32kb' }), wrap(async (req, res) => {
   const complete = aiOf(req);
   if (!complete) return res.status(503).json({ error: NOT_SET_UP });
   const question = String(req.body?.message ?? '').trim();
@@ -122,24 +122,24 @@ router.post('/chat', requirePermission('view'), express.json({ limit: '32kb' }),
 
 // ---------- the person's chats ----------
 
-router.get('/chat/conversations', requirePermission('view'), wrap(async (req, res) => {
+router.get('/chat/conversations', requirePermission('all-sections'), wrap(async (req, res) => {
   const chats = await Chat.find(own(req), { title: 1, updatedAt: 1 }).sort({ updatedAt: -1 }).limit(30).lean();
   res.json({ items: chats.map((c) => ({ id: c._id, title: c.title, updatedAt: c.updatedAt })) });
 }));
 
-router.get('/chat/conversations/:id', requirePermission('view'), wrap(async (req, res) => {
+router.get('/chat/conversations/:id', requirePermission('all-sections'), wrap(async (req, res) => {
   if (!isId(req.params.id)) return res.status(404).json({ error: 'That chat is no longer there.' });
   const chat = await Chat.findOne({ _id: req.params.id, ...own(req) }).lean();
   if (!chat) return res.status(404).json({ error: 'That chat is no longer there.' });
   res.json({ id: chat._id, title: chat.title, messages: chat.messages.map(shownMessage) });
 }));
 
-router.delete('/chat/conversations/:id', requirePermission('view'), wrap(async (req, res) => {
+router.delete('/chat/conversations/:id', requirePermission('all-sections'), wrap(async (req, res) => {
   if (isId(req.params.id)) await Chat.deleteOne({ _id: req.params.id, ...own(req) });
   res.json({ ok: true });
 }));
 
-router.post('/chat/conversations/:id/messages/:messageId/feedback', requirePermission('view'), express.json({ limit: '1kb' }), wrap(async (req, res) => {
+router.post('/chat/conversations/:id/messages/:messageId/feedback', requirePermission('all-sections'), express.json({ limit: '1kb' }), wrap(async (req, res) => {
   const value = ['up', 'down'].includes(req.body?.value) ? req.body.value : '';
   if (!isId(req.params.id) || !isId(req.params.messageId)) return res.status(404).json({ error: 'Not found.' });
   const done = await Chat.updateOne({ _id: req.params.id, ...own(req), 'messages._id': req.params.messageId }, { $set: { 'messages.$.feedback': value } });
@@ -148,7 +148,7 @@ router.post('/chat/conversations/:id/messages/:messageId/feedback', requirePermi
 }));
 
 // A change IJF AI proposed: done (through the dashboard's own routes, recorded as via IJF AI) or cancelled.
-router.post('/chat/conversations/:id/actions/:actionId', requirePermission('view'), express.json({ limit: '1kb' }), wrap(async (req, res) => {
+router.post('/chat/conversations/:id/actions/:actionId', requirePermission('all-sections'), express.json({ limit: '1kb' }), wrap(async (req, res) => {
   if (!isId(req.params.id) || !isId(req.params.actionId)) return res.status(404).json({ error: 'Not found.' });
   const chat = await Chat.findOne({ _id: req.params.id, ...own(req) });
   const message = chat?.messages.find((m) => m.actions?.some((a) => String(a._id) === req.params.actionId));
@@ -163,7 +163,7 @@ router.post('/chat/conversations/:id/actions/:actionId', requirePermission('view
     const permission = action.type === 'set-follow-up' ? 'record-outcomes' : 'edit-hr-details';
     if (!can(req.person.role, permission)) return res.status(403).json({ error: "Your role can't make this change." });
     try {
-      await doAction({ type: action.type, payload: action.payload }, req.person);
+      await doAction({ type: action.type, payload: action.payload }, req.person, req.app);
       action.status = 'done';
       action.doneAt = new Date();
     } catch (err) {
@@ -178,7 +178,7 @@ router.post('/chat/conversations/:id/actions/:actionId', requirePermission('view
 
 // ---------- the day's briefing and reminders ----------
 
-router.get('/chat/briefing', requirePermission('view'), wrap(async (req, res) => {
+router.get('/chat/briefing', requirePermission('all-sections'), wrap(async (req, res) => {
   const complete = aiOf(req);
   if (!complete) return res.status(503).json({ error: NOT_SET_UP });
   const day = today();
@@ -211,7 +211,7 @@ router.get('/chat/briefing', requirePermission('view'), wrap(async (req, res) =>
 }));
 
 // What needs attention, counted from the data (no AI, no cost). Each with a link and a question to ask.
-router.get('/chat/reminders', requirePermission('view'), wrap(async (req, res) => {
+router.get('/chat/reminders', requirePermission('all-sections'), wrap(async (req, res) => {
   const [perf, jobsToday, meta] = await Promise.all([
     callRoute('GET', '/performance', { query: { days: 30 } }),
     callRoute('GET', '/jobs', { query: { days: 1, limit: 1 } }),

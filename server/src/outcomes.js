@@ -18,6 +18,16 @@ export const REMARKS = {
   expired: 'Expired',
   other: 'Others',
 };
+// Names may include initials, apostrophes, hyphens and non-Latin scripts.
+// Reject the review vocabulary even when it is pasted without brackets or spaces.
+export function validStudentName(name) {
+  const text = String(name ?? '').normalize('NFKC').trim();
+  if (!/^\p{L}[\p{L}\p{M} .'\u2019-]*$/u.test(text)) return false;
+  const compact = text.toLowerCase().replace(/[\s.'\u2019-]/g, '');
+  return !/dnp|cvshared|sharedcv|didnotpick|notpicked|notreachable|switchedoff|wrongnumber|wrongemail|notperson|notcorrectperson|noopening|lowbudget|applyon|callback|notinterested|noresponse|noanswer|noteligible|notapplicable/.test(compact)
+    && !/\b(?:busy|expired|others?|wrong|cv|resume|shared|apply|applied|budget|salary|hiring|rejected|interview|feedback|followup|remark|whatsapp|vacancy|unreachable|called|ringing|sent|pending|asked|later|mail|email|na)\b/i.test(text);
+}
+
 export const STUDENT_LIMIT = 60; // as for the students of a job (api/followUp.js)
 export const NOTE_LIMIT = 300; // an "Others" remark
 export const OPENINGS_LIMIT = 100; // the openings one change is made at (jobs)
@@ -49,19 +59,14 @@ export function remarkOf(label) {
 
 // Checks one change to a number's or email's follow-up, from the performance report or the Assign page:
 //   { job, field: 'phone' | 'email', value, student, add: true }     give it to the student
-//   { job, field, value, student, remove: true }                     take it back (their remark goes with it)
-//   { job, field, value, student, status, note? }                    a remark on the student's call, added to the
-//                                                                     ones before ('' clears them all), giving it
-//                                                                     to them first if need be; student '': the
-//                                                                     number's own remark while no student has it
-// A number can go to several students, each with a remark of their own. As the report sent before that: a
-// student alone is "give", and a remark without a student is the only student's (studentSent: false).
+//   { job, field, value, student, remove: true }   archive the assignment and its reviews
+//   { job, field, value, student, status, note? }  append a review to an active assignment
 // Also, with any of those:
 //   jobs: [job ids]   the same number at the same company's other openings (Assign numbers and the Review board
 //                     show them as one row): the change is made at each of them too (`job` is always one of them)
 //   again: true       give a student a number they already have at another opening (without it: refused, so the
 //                     page can ask first)
-// Returns { value: { job, jobs, field, value, key, student, studentSent, again, add?, remove?, status?, note? } }
+// Returns { value: { job, jobs, field, value, key, student, again, add?, remove?, status?, note? } }
 // (jobs: `job` first, each once) or { error }.
 const JOB_ID = /^[a-f\d]{24}$/i;
 export function parseOutcomeInput(body) {
@@ -80,7 +85,7 @@ export function parseOutcomeInput(body) {
   if (!value || value.length > 120) return { error: 'value must be the phone number or email.' };
   const student = clean(body.student);
   if (student.length > STUDENT_LIMIT) return { error: `Assigned to: "${clip(student)}" is too long for a name (at most ${STUDENT_LIMIT} characters).` };
-  const out = { job, jobs, field: body.field, value, key: contactKey(body.field, value), student, studentSent: 'student' in body, again: body.again === true };
+  const out = { job, jobs, field: body.field, value, key: contactKey(body.field, value), student, again: body.again === true };
 
   if (body.remove === true) return student ? { value: { ...out, remove: true } } : { error: 'Say which student to take it back from.' };
   if ('status' in body) {
@@ -92,8 +97,10 @@ export function parseOutcomeInput(body) {
     out.status = status;
     out.note = note;
   }
+  if ('status' in out && (!out.status || body.add === true)) return { error: 'Assign the student first, then add a review. Previous reviews cannot be cleared.' };
   if (body.add === true || (student && !('status' in out))) {
     if (!student) return { error: 'Say which student to give it to.' };
+    if (typeof body.student !== 'string' || !validStudentName(student)) return { error: 'Enter only the student name. Record feedback separately under Review.' };
     out.add = true;
   }
   if (!out.add && !('status' in out)) return { error: 'Send a student or a remark.' };
@@ -113,9 +120,7 @@ export function studentChange(field, value, before, after) {
 }
 
 // A remark recorded is added to the call's remarks (the ones before it stay), so it is always a change, even the
-// same remark again (a second DNP after calling back): change 'added', the remark in `added`, and before → after
-// the latest remark. Clearing (status '': only as the report did before remarks were kept; the AI can still ask
-// for it) removes them all.
+// same remark again. The removal event ends the active review in reports. Its history is archived.
 export function remarkChange(field, value, student, was, next) {
   const [before, after] = [remarkLabel(field, was.status, was.note), remarkLabel(field, next.status, next.note)];
   if (before === after && !after) return [];

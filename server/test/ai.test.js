@@ -163,16 +163,22 @@ test('a proposed change waits for Confirm; then it is saved like on the dashboar
   assert.equal(taken.done.message.actions.length, 0);
   assert.match(taken.done.message.content, /This number already exists/);
 
-  // A follow-up for one of a job's numbers (named by its stand-in), then cancelled.
-  script = [
-    { tools: [{ name: 'show_contacts', args: { job_id: String(job1._id) } }] },
-    { tools: [{ name: 'propose_follow_up', args: (m) => ({ job_id: String(job1._id), contact: lastTool(m).shownToThePerson[0].phones[0], student: 'Kavya Rao', remark: 'cv-shared' }) }] },
-    { text: 'Click Confirm.' },
-  ];
-  const follow = await ask("Mark Acme's number as CV shared and give it to Kavya Rao");
-  const proposal = follow.done.message.actions[0];
-  assert.match(proposal.summary, /^98450 12345 \(Data Analyst 1 at Acme Analytics\): give it to Kavya Rao; add the remark "CV shared"/);
-  await json(`chat/conversations/${follow.done.chatId}/actions/${proposal.id}`, { method: 'POST', body: JSON.stringify({ decision: 'confirm' }) });
+  // Assignment and review are separate confirmations.
+  async function propose(extra) {
+    script = [
+      { tools: [{ name: 'show_contacts', args: { job_id: String(job1._id) } }] },
+      { tools: [{ name: 'propose_follow_up', args: (m) => ({ job_id: String(job1._id), contact: lastTool(m).shownToThePerson[0].phones[0], student: 'Kavya Rao', ...extra }) }] },
+      { text: (m) => lastTool(m).error || 'Click Confirm.' },
+    ];
+    return (await ask('Follow up for Kavya Rao')).done;
+  }
+  assert.match((await propose({ remark: 'cv-shared' })).message.content, /Assign the contact/);
+  for (const extra of [{}, { remark: 'cv-shared' }]) {
+    const follow = await propose(extra);
+    const proposal = follow.message.actions[0];
+    const saved = await json('chat/conversations/' + follow.chatId + '/actions/' + proposal.id, { method: 'POST', body: JSON.stringify({ decision: 'confirm' }) });
+    assert.equal(saved.body.action.status, 'done');
+  }
   const outcome = await ContactOutcome.findOne({ job: job1._id }).lean();
   assert.deepEqual([outcome.student, outcome.status], ['Kavya Rao', 'cv-shared']);
 
@@ -202,26 +208,26 @@ test('a proposed change waits for Confirm; then it is saved like on the dashboar
     await Activity.deleteMany({ 'job.id': other._id });
   }
 
-  script = [{ tools: [{ name: 'propose_hr_details', args: { job_id: String(job1._id), students: ['Neha'] } }] }, { text: 'Confirm?' }];
-  const cancel = await ask('Give the Acme job to Neha too');
+  script = [{ tools: [{ name: 'propose_hr_details', args: { job_id: String(job1._id), note: 'Call Neha' } }] }, { text: 'Confirm?' }];
+  const cancel = await ask('Add a note to Acme');
   const c = await json(`chat/conversations/${cancel.done.chatId}/actions/${cancel.done.message.actions[0].id}`, { method: 'POST', body: JSON.stringify({ decision: 'cancel' }) });
   assert.equal(c.body.action.status, 'cancelled');
-  assert.ok(!(await Job.findById(job1._id).lean()).manual.assignedTo?.includes('Neha'));
+  assert.ok(!(await Job.findById(job1._id).lean()).manual.remarks?.includes('Call Neha'));
 });
 
 test('chats are kept per person, with feedback; nobody else can open them', async () => {
   script = [{ text: 'Hello.' }];
-  const a = await ask('hi', { auth: 'RESEARCH_TEAM:riya@example.com' });
-  const list = await json('chat/conversations', { headers: { Authorization: 'Bearer RESEARCH_TEAM:riya@example.com' } });
+  const a = await ask('hi', { auth: 'ADMIN:riya@example.com' });
+  const list = await json('chat/conversations', { headers: { Authorization: 'Bearer ADMIN:riya@example.com' } });
   assert.deepEqual(list.body.items.map((c) => c.title), ['hi']);
-  const open = await json(`chat/conversations/${a.done.chatId}`, { headers: { Authorization: 'Bearer RESEARCH_TEAM:riya@example.com' } });
+  const open = await json(`chat/conversations/${a.done.chatId}`, { headers: { Authorization: 'Bearer ADMIN:riya@example.com' } });
   assert.deepEqual(open.body.messages.map((m) => [m.role, m.content]), [['user', 'hi'], ['assistant', 'Hello.']]);
   assert.ok(!JSON.stringify(open.body).includes('modelContent') && !JSON.stringify(open.body).includes('secrets'));
   assert.equal((await json(`chat/conversations/${a.done.chatId}`)).status, 404, "someone else's chat");
-  const fb = await json(`chat/conversations/${a.done.chatId}/messages/${a.done.message.id}/feedback`, { method: 'POST', headers: { Authorization: 'Bearer RESEARCH_TEAM:riya@example.com' }, body: JSON.stringify({ value: 'up' }) });
+  const fb = await json(`chat/conversations/${a.done.chatId}/messages/${a.done.message.id}/feedback`, { method: 'POST', headers: { Authorization: 'Bearer ADMIN:riya@example.com' }, body: JSON.stringify({ value: 'up' }) });
   assert.equal(fb.body.value, 'up');
   assert.equal((await Chat.findById(a.done.chatId).lean()).messages[1].feedback, 'up');
-  await json(`chat/conversations/${a.done.chatId}`, { method: 'DELETE', headers: { Authorization: 'Bearer RESEARCH_TEAM:riya@example.com' } });
+  await json(`chat/conversations/${a.done.chatId}`, { method: 'DELETE', headers: { Authorization: 'Bearer ADMIN:riya@example.com' } });
   assert.equal(await Chat.countDocuments({ _id: a.done.chatId }), 0);
 });
 
@@ -230,8 +236,8 @@ test('the daily limit stops more questions without saying the number', async () 
   config.ai.dailyLimit = 2;
   try {
     script = [{ text: 'One.' }, { text: 'Two.' }];
-    for (const q of ['q1', 'q2']) assert.equal((await ask(q, { auth: 'PLACEMENT_STAFF:limit@example.com' })).status, 200);
-    const third = await ask('q3', { auth: 'PLACEMENT_STAFF:limit@example.com' });
+    for (const q of ['q1', 'q2']) assert.equal((await ask(q, { auth: 'ADMIN:limit@example.com' })).status, 200);
+    const third = await ask('q3', { auth: 'ADMIN:limit@example.com' });
     assert.equal(third.status, 429);
     assert.equal(third.body.error, "You've asked IJF AI a lot today. It will be ready for you again tomorrow.");
     assert.ok(!/\d/.test(third.body.error), 'no number in it');
@@ -287,13 +293,13 @@ test('sign-in, roles, usage for admins, and a server without a key', async () =>
 test('the question is saved before the answer, and a chat that is gone starts a new one', async () => {
   let savedWhileAnswering = null;
   script = [{ during: async () => (savedWhileAnswering = await Chat.findOne({ 'messages.content': 'saved first?' }).lean()), text: 'Yes.' }];
-  const r = await ask('saved first?', { auth: 'RESEARCH_TEAM:keep@example.com' });
+  const r = await ask('saved first?', { auth: 'ADMIN:keep@example.com' });
   assert.ok(savedWhileAnswering, 'the chat and its question exist while the AI is still answering (a restart then loses only the answer)');
   assert.deepEqual(savedWhileAnswering.messages.map((m) => m.role), ['user']);
   assert.deepEqual((await Chat.findById(r.done.chatId).lean()).messages.map((m) => m.role), ['user', 'assistant']);
 
   script = [{ text: 'New chat.' }];
-  const gone = await ask('after a restart', { chatId: '0123456789abcdef01234567', auth: 'RESEARCH_TEAM:keep@example.com' });
+  const gone = await ask('after a restart', { chatId: '0123456789abcdef01234567', auth: 'ADMIN:keep@example.com' });
   assert.equal(gone.status, 200);
   assert.notEqual(String(gone.done.chatId), '0123456789abcdef01234567');
   assert.equal(gone.done.message.content, 'New chat.');

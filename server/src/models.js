@@ -39,6 +39,10 @@ const jobSchema = new mongoose.Schema(
     // Only the dashboard changes this, so a collection never overwrites it, and a job with it is never
     // removed by the cleanup. Shown instead of the found phone/email. Absent = nothing entered.
     // phoneKeys: the phone number(s) as bare digits (see phoneKey), so a number can't be entered twice.
+    starredContact: {
+      type: new mongoose.Schema({ field: { type: String, enum: ['phone', 'email'] }, key: String }, { _id: false }),
+      default: undefined,
+    },
     manual: {
       type: new mongoose.Schema(
         {
@@ -238,6 +242,15 @@ const activitySchema = new mongoose.Schema(
       course: String,
     },
     changes: { type: [changeSchema], required: true },
+    // Immutable snapshot when an active assignment ends, including pre-history remarks.
+    endedAssignment: {
+      type: new mongoose.Schema({
+        field: String, key: String, student: String, assignedAt: Date,
+        assignedBy: { email: String, name: String },
+        history: [new mongoose.Schema({ status: String, note: String, at: Date, by: { email: String, name: String } }, { _id: false })],
+      }, { _id: false }),
+      default: undefined,
+    },
     // "Use this HR": the HR contact was copied from this job of the same company (POST /jobs/:id/copy-hr)
     copiedFrom: {
       type: new mongoose.Schema({ id: mongoose.Schema.Types.ObjectId, set: String, title: String, company: String }, { _id: false }),
@@ -270,6 +283,8 @@ const contactOutcomeSchema = new mongoose.Schema(
     key: { type: String, required: true },
     value: String, // as written
     student: String,
+    assignedAt: Date,
+    assignedBy: { email: String, name: String },
     status: String, // dnp | busy | switched-off | wrong | not-person | cv-shared | no-openings | expired | other (outcomes.js REMARKS)
     note: String, // the words of an "Others" remark
     // Every remark recorded on this call, oldest first (a new one is added, never replacing the ones before);

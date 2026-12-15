@@ -9,7 +9,7 @@ import { createApp } from '../src/app.js';
 import { AuthError } from '../src/auth.js';
 import { Activity, CollectorRun, Job, NonFilteredJob } from '../src/models.js';
 import { forgetCompanySpellings } from '../src/sameCompany.js';
-import { can, PERMISSIONS, roleFrom, ROLES } from '../src/config/access.js';
+import { roleFrom } from '../src/config/access.js';
 import { FOUND_BY_REQUIRED, PHONE_EXISTS } from '../src/api/followUp.js';
 import { fingerprintFor } from '../src/normalize.js';
 import { canonicalLink, EXPERIENCE_UNREADABLE, jobLink, parseAddedJobInput, readExperience, siteFromUrl, TEAM_PLATFORM } from '../src/addedJobs.js';
@@ -435,10 +435,10 @@ test('a failure once the job is saved: the save stands; a failure before that le
     assert.equal(row.known, undefined, 'the same answer as before: the row');
 
     // The job can't take its HR contact, and that save can't take its record back either: the add removes both.
-    const update = Job.findByIdAndUpdate;
+    const update = Job.findOneAndUpdate;
     const deleteOne = Activity.deleteOne;
-    Job.findByIdAndUpdate = function () {
-      Job.findByIdAndUpdate = update;
+    Job.findOneAndUpdate = function () {
+      Job.findOneAndUpdate = update;
       throw new Error('update failed');
     };
     Activity.deleteOne = function () {
@@ -449,7 +449,7 @@ test('a failure once the job is saved: the save stands; a failure before that le
       const failed = await add(job({ company: 'Orphan Two', url: 'https://orphan.co/jobs/2', phone: ['98450 77777'], foundBy: 'apollo' }));
       assert.equal(failed.status, 500);
     } finally {
-      Job.findByIdAndUpdate = update;
+      Job.findOneAndUpdate = update;
       Activity.deleteOne = deleteOne;
     }
     assert.equal(await Job.countDocuments({ company: 'Orphan Two' }), 0);
@@ -528,17 +528,9 @@ test('sign-in is needed; the activity record can list only the jobs added by han
   assert.equal((await fetch(`${base}/added-jobs/check?company=x`, { headers: { Authorization: 'Bearer signed-out' } })).status, 401);
   assert.equal((await send(`added-jobs/${tekion._id}`, 'DELETE', null, 'signed-out')).status, 401);
   assert.equal((await add(job({ company: 'Nobody Co', url: 'https://nobody.co/1' }), 'INTERN:intern@example.com')).status, 403, 'no allowed role');
-  // Every role may add jobs; a role without the permission would be told so.
-  assert.ok(ROLES.every((role) => can(role, 'add-jobs')));
-  const research = PERMISSIONS.RESEARCH_TEAM;
-  PERMISSIONS.RESEARCH_TEAM = research.filter((p) => p !== 'add-jobs');
-  try {
-    const refused = await add(job({ company: 'Nobody Co', url: 'https://nobody.co/1' }), 'RESEARCH_TEAM:aman@example.com');
-    assert.equal(refused.status, 403);
-    assert.equal((await refused.json()).error, "Your role can't add jobs.");
-  } finally {
-    PERMISSIONS.RESEARCH_TEAM = research;
-  }
+  const refused = await add(job({ company: 'Nobody Co', url: 'https://nobody.co/1' }), 'STUDENT_MANAGEMENT:aman@example.com');
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error, "Your role can't add jobs.");
   assert.equal(await Job.countDocuments({ company: 'Nobody Co' }), 0);
 
   // A usual HR details save is not a new job.
@@ -550,7 +542,7 @@ test('sign-in is needed; the activity record can list only the jobs added by han
   assert.ok(newJobs.items.every((r) => r.newJob?.url));
 });
 
-test('removing a job added by hand: by who added it or an admin, only while no site has it', async () => {
+test('removing a job added by hand: admins only, only while no site has it', async () => {
   const riya = 'PLACEMENT_STAFF:riya@example.com';
   const addAs = async (company, token) => (await (await add(job({ company, url: `https://${company.toLowerCase().replace(/\W/g, '')}.in/jobs/1` }), token)).json()).job;
   const remove = (id, token) => send(`added-jobs/${id}`, 'DELETE', null, token);
@@ -559,8 +551,8 @@ test('removing a job added by hand: by who added it or an admin, only while no s
   assert.equal(mine.addedBy.email, 'riya@example.com');
   const other = await remove(mine._id, 'RESEARCH_TEAM:aman@example.com');
   assert.equal(other.status, 403);
-  assert.equal((await other.json()).error, 'Only the person who added this job, or an admin, can remove it.');
-  assert.equal((await remove(mine._id, 'PLACEMENT_STAFF:Riya@Example.com')).status, 204, 'the same email in any case');
+  assert.equal((await remove(mine._id, riya)).status, 403, 'the author cannot access the admin section');
+  assert.equal((await remove(mine._id, 'ADMIN:Riya@Example.com')).status, 204, 'the same email in any case');
   assert.equal(await Job.exists({ _id: mine._id }), null);
   assert.deepEqual((await get(`jobs?id=${mine._id}`)).items, []);
   const record = await Activity.findOne({ 'job.id': mine._id, action: 'removed' }).lean();
@@ -575,7 +567,7 @@ test('removing a job added by hand: by who added it or an admin, only while no s
   // Once the collector has found it too, it stays.
   const third = await addAs('Riya Three', riya);
   await Job.updateOne({ _id: third._id }, { $push: { platforms: 'Naukri' } });
-  const found = await remove(third._id, riya);
+  const found = await remove(third._id);
   assert.equal(found.status, 409);
   assert.equal((await found.json()).error, 'The scraper has found this job too, so it stays on the dashboard.');
   assert.ok(await Job.exists({ _id: third._id }));

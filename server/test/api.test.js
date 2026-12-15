@@ -214,7 +214,7 @@ test('several phone numbers and emails, one per box: up to 10 numbers and 20 ema
   assert.equal(parseFollowUpInput({ email: emails(21) }).error, 'Email: at most 20 addresses per job.');
 });
 
-test('a job can be assigned to several students: saved, shown, searched, in the CSV, not counted as HR details', async () => {
+test('legacy job assignments remain readable: saved, shown, searched, in the CSV, not counted as HR details', async () => {
   const parsed = parseFollowUpInput({ assignedTo: ['Riya Sharma', '', ' Aman  Gupta ', 'riya sharma'] }).value;
   assert.deepEqual(parsed.assignedTo, ['Riya Sharma', 'Aman Gupta'], 'trimmed, empty boxes ignored, each name once');
   assert.match(parseFollowUpInput({ assignedTo: ['x'.repeat(61)] }).error, /^Assign to: ".*" is too long for a name/);
@@ -226,12 +226,13 @@ test('a job can be assigned to several students: saved, shown, searched, in the 
   const list = async (q = '') => (await fetch(`${base}/jobs?days=1&limit=100${q}`)).json();
   const before = (await list()).withContact;
 
-  const saved = await put({ phone: [], email: [], remarks: '', assignedTo: ['Riya Sharma', 'Aman Gupta'] });
-  assert.equal(saved.status, 200);
-  assert.deepEqual((await saved.json()).contact.assignedTo, ['Riya Sharma', 'Aman Gupta']);
+  assert.equal((await put({ assignedTo: ['Riya Sharma', 'Aman Gupta'] })).status, 400);
+  await Job.updateOne({ _id: job1._id }, { $set: { 'manual.assignedTo': ['Riya Sharma', 'Aman Gupta'] } });
   assert.deepEqual((await Job.findById(job1._id).lean()).manual.assignedTo, ['Riya Sharma', 'Aman Gupta'], 'stored');
   assert.equal((await list()).withContact, before, 'students alone are not HR details');
 
+  const suggestions = await fetch(`${base}/student-suggestions`, { headers: { Authorization: 'Bearer PLACEMENT_STAFF:staff@example.com' } });
+  assert.deepEqual(await suggestions.json(), ['Aman Gupta', 'Riya Sharma']);
   const found = await list('&q=aman');
   assert.deepEqual(found.items.map((j) => j.title), ['Data Analyst 1'], "searching a student's name finds the jobs assigned to them");
 
@@ -239,13 +240,13 @@ test('a job can be assigned to several students: saved, shown, searched, in the 
   assert.match(csv.split('\r\n')[0], /Phone,Email,Assigned to,Remarks/);
   assert.match(csv, /Riya Sharma; Aman Gupta/);
 
-  // Other details saved later keep the students only if they are sent again (the dashboard always sends them).
-  await put({ phone: [], email: [], remarks: 'Called', assignedTo: ['Riya Sharma'] });
-  assert.deepEqual((await Job.findById(job1._id).lean()).manual.assignedTo, ['Riya Sharma']);
+  // HR edits preserve legacy assignments.
+  await put({ phone: [], email: [], remarks: 'Called', assignedTo: [] });
+  assert.deepEqual((await Job.findById(job1._id).lean()).manual.assignedTo, ['Riya Sharma', 'Aman Gupta']);
   assert.equal((await list()).withContact, before + 1, 'a note counts');
 
   await put({ phone: [], email: [], remarks: '', assignedTo: [] });
-  assert.equal((await Job.findById(job1._id).lean()).manual, undefined, 'nothing left: removed');
+  await Job.updateOne({ _id: job1._id }, { $unset: { manual: 1 } });
 });
 
 test('HR names and profile links: checked, saved, shown, searched, in the CSV and the activity record, counted as HR details', async () => {
@@ -802,19 +803,19 @@ test('every change to HR details is recorded: who (email), which job, and what w
   assert.deepEqual({ id: String(entry.job.id), set: entry.job.set, title: entry.job.title }, { id: String(job._id), set: 'filtered', title: job.title });
   assert.deepEqual(entry.changes.map((c) => [c.field, c.change, c.added]), [['phone', 'added', ['93456 70011']], ['email', 'added', ['hr@acme.in']], ['foundBy', 'added', []]]);
 
-  // Edited: a second number, the email removed, a student and a note added.
-  await putAs(job._id, { phone: ['93456 70011', '080 5555 0101'], email: [], assignedTo: ['Riya Sharma'], remarks: 'Called HR' }, 'ADMIN:aman@example.com');
+  // Edited: a second number, the email removed, a note added.
+  await putAs(job._id, { phone: ['93456 70011', '080 5555 0101'], email: [], remarks: 'Called HR' }, 'ADMIN:aman@example.com');
   [entry] = await Activity.find().sort({ at: -1 }).lean();
   assert.equal(entry.actor.email, 'aman@example.com');
   assert.equal(entry.action, 'edited');
   const byField = Object.fromEntries(entry.changes.map((c) => [c.field, c]));
   assert.deepEqual([byField.phone.change, byField.phone.added, byField.phone.removed], ['edited', ['080 5555 0101'], []]);
   assert.deepEqual([byField.email.change, byField.email.before, byField.email.after], ['removed', ['hr@acme.in'], []]);
-  assert.deepEqual([byField.assignedTo.change, byField.remarks.change, byField.remarks.after], ['added', 'added', ['Called HR']]);
+  assert.deepEqual([byField.remarks.change, byField.remarks.after], ['added', ['Called HR']]);
 
   // Saving it again as it is: nothing changed, nothing recorded. Refused saves aren't recorded either.
   const count = await Activity.countDocuments();
-  await putAs(job._id, { phone: ['93456 70011', '080 5555 0101'], email: [], assignedTo: ['Riya Sharma'], remarks: 'Called HR' }, riya);
+  await putAs(job._id, { phone: ['93456 70011', '080 5555 0101'], email: [], remarks: 'Called HR' }, riya);
   assert.equal((await putAs(job._id, { ...empty, phone: ['98450 12345'] }, riya)).status, 409, "a number in another job's posting");
   assert.equal((await putAs(job._id, { ...empty, phone: ['12345'] }, riya)).status, 400);
   assert.equal(await Activity.countDocuments(), count, 'no record without a change');
@@ -823,7 +824,7 @@ test('every change to HR details is recorded: who (email), which job, and what w
   await putAs(job._id, empty, riya);
   [entry] = await Activity.find().sort({ at: -1 }).lean();
   assert.equal(entry.action, 'removed');
-  assert.deepEqual(entry.changes.map((c) => c.field).sort(), ['assignedTo', 'foundBy', 'phone', 'remarks'], 'with the contacts, where they were found goes too');
+  assert.deepEqual(entry.changes.map((c) => c.field).sort(), ['foundBy', 'phone', 'remarks'], 'with the contacts, where they were found goes too');
 
   // Reading the record: newest first, by job, by person, page by page.
   const get = async (q, auth) => fetch(`${base}/activity?${q}`, auth ? { headers: { Authorization: `Bearer ${auth}` } } : {});
@@ -1095,7 +1096,7 @@ test('follow-up of each number/email: given to several students, each call with 
   const job4 = await Job.findOne({ fingerprint: 'f4' }).lean();
   await putAs(job4._id, empty);
   assert.equal((await putAs(job4._id, { ...empty, phone: ['93456 70041'], email: ['hr@zeta.in'] }, 'RESEARCH_TEAM:asha@example.com')).status, 200);
-  const caller = 'PLACEMENT_STAFF:caller@example.com';
+  const caller = 'ADMIN:caller@example.com';
   const put = async (body, auth = caller) => {
     const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth}` }, body: JSON.stringify(body) });
     return { status: res.status, body: await res.json() };
@@ -1152,21 +1153,19 @@ test('follow-up of each number/email: given to several students, each call with 
     "Kavya's call: every remark, oldest first",
   );
 
-  // A remark for a student who doesn't have it yet gives it to them first.
+  // Reviews require a separate assignment first.
+  assert.equal((await put({ ...phone, student: 'Neha Verma', status: 'busy' })).status, 400);
+  assert.equal((await put({ ...phone, student: 'Neha Verma', add: true })).status, 200);
   res = await put({ ...phone, student: 'Neha Verma', status: 'busy' });
   assert.deepEqual(followUps(res).at(-1), ['Neha Verma', 'busy', '']);
-  assert.deepEqual((await latest()).changes.map((c) => c.field), ['contactStudent', 'contactRemark', 'assignedTo']);
+  assert.deepEqual((await latest()).changes.map((c) => c.field), ['contactRemark']);
   assert.ok((await students()).includes('Neha Verma'));
 
-  // The email: a remark before anyone has it ("Wrong number" reads "Wrong email"); the first student given it
-  // takes that remark.
-  res = await put({ ...email, student: '', status: 'wrong' });
-  assert.deepEqual(followUps(res), [['', 'wrong', '']]);
-  assert.deepEqual((await latest()).changes[0].after, ['Wrong email']);
+  assert.equal((await put({ ...email, student: '', status: 'wrong' })).status, 400);
   res = await put({ ...email, student: 'Aman Gupta', add: true });
-  assert.deepEqual(followUps(res), [['Aman Gupta', 'wrong', '']], 'the remark is now his call');
-  // As the report sent before a number could go to several students: a remark alone is the only student's.
-  res = await put({ ...email, status: 'dnp' });
+  assert.deepEqual(followUps(res), [['Aman Gupta', '', '']]);
+  assert.equal((await put({ ...email, status: 'dnp' })).status, 400);
+  res = await put({ ...email, student: 'Aman Gupta', status: 'dnp' });
   assert.deepEqual(followUps(res), [['Aman Gupta', 'dnp', '']]);
 
   // The report: each number with all its follow-ups (the first given first), and the students to suggest.
@@ -1226,7 +1225,7 @@ test("a call keeps every remark: a new one is added and the ones before stay, al
     },
   ]);
   const put = async (body) => {
-    const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:caller@example.com' }, body: JSON.stringify(body) });
+    const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ADMIN:caller@example.com' }, body: JSON.stringify(body) });
     return { status: res.status, body: await res.json() };
   };
   const phone = { job: String(job._id), field: 'phone', value: '+91 97111 22233' };
@@ -1256,11 +1255,10 @@ test("a call keeps every remark: a new one is added and the ones before stay, al
     assert.deepEqual(both.map((r) => r.status), [200, 200]);
     assert.deepEqual((await stored('phone', 'Riya Sen')).history.slice(2).map((h) => h.status).sort(), ['busy', 'switched-off']);
 
-    // The number's own remarks, made before anyone had it, go to the first student given it, then theirs after.
-    await put({ ...email, student: '', status: 'wrong' });
-    res = await put({ ...email, student: '', status: 'other', note: 'Bounced twice' });
-    assert.deepEqual(historyOf(res.body.outcomes[0]), [['wrong', ''], ['other', 'Bounced twice']]);
     await put({ ...email, student: 'Dev Patel', add: true });
+    await put({ ...email, student: 'Dev Patel', status: 'wrong' });
+    res = await put({ ...email, student: 'Dev Patel', status: 'other', note: 'Bounced twice' });
+    assert.deepEqual(historyOf(res.body.outcomes[0]), [['wrong', ''], ['other', 'Bounced twice']]);
     res = await put({ ...email, student: 'Dev Patel', status: 'no-openings' });
     assert.deepEqual(res.body.outcomes.map((o) => [o.student, o.status, historyOf(o)]), [
       ['Dev Patel', 'no-openings', [['wrong', ''], ['other', 'Bounced twice'], ['no-openings', '']]],
@@ -1272,10 +1270,8 @@ test("a call keeps every remark: a new one is added and the ones before stay, al
     assert.equal(row.feedback.status, 'no-openings');
     assert.deepEqual(row.now.history.map((h) => h.status), ['wrong', 'other', 'no-openings']);
 
-    // Clearing (as the report did before remarks were kept; the AI can still be asked to): none left.
-    res = await put({ ...email, student: 'Dev Patel', status: '' });
-    assert.deepEqual(res.body.outcomes.map((o) => [o.status, o.history]), [['', []]]);
-    assert.equal((await stored('email', 'Dev Patel')).history, undefined);
+    assert.equal((await put({ ...email, student: 'Dev Patel', status: '' })).status, 400);
+    assert.equal((await stored('email', 'Dev Patel')).history.length, 3);
   } finally {
     await ContactOutcome.deleteMany({ job: job._id });
     await Activity.deleteMany({ 'job.id': job._id });
@@ -1295,7 +1291,7 @@ test('the CVs shared, for points: once per call, on the day the CV was shared, c
     },
   ]);
   const put = async (body) => {
-    const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:caller@example.com' }, body: JSON.stringify(body) });
+    const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ADMIN:caller@example.com' }, body: JSON.stringify(body) });
     return { status: res.status, body: await res.json() };
   };
   const report = async (query = 'days=1') => (await fetch(`${base}/performance?${query}`)).json();
@@ -1306,6 +1302,7 @@ test('the CVs shared, for points: once per call, on the day the CV was shared, c
     assert.equal((await putAs(job._id, { ...empty, phone: ['97222 33344'], email: ['hr@points.in'] }, 'RESEARCH_TEAM:finder@example.com')).status, 200);
     const added = (await Activity.findOne({ 'job.id': job._id }).sort({ at: -1 }).lean()).at;
     assert.deepEqual(await events(), [], 'no CV shared yet');
+    await put({ ...phone, student: 'Riya Sen', add: true });
     await put({ ...phone, student: 'Riya Sen', status: 'dnp' });
     assert.deepEqual(await events(), [], 'DNP is not a CV shared');
 
@@ -1324,20 +1321,24 @@ test('the CVs shared, for points: once per call, on the day the CV was shared, c
     await put({ ...phone, student: 'Riya Sen', status: 'no-openings' });
     list = await events();
     assert.deepEqual([list.length, list[0].at], [1, first.at]);
-    // Another student's call on the same number: another CV shared. The email, before anyone had it: student ''.
+    // Another student's call on the same number: another CV shared. The email, a separate assignment.
+    await put({ ...phone, student: 'Dev Patel', add: true });
     await put({ ...phone, student: 'Dev Patel', status: 'cv-shared' });
-    await put({ ...email, student: '', status: 'cv-shared' });
+    await put({ ...email, student: 'Aman', add: true });
+    await put({ ...email, student: 'Aman', status: 'cv-shared' });
     list = await events();
-    assert.deepEqual(list.map((e) => [e.field, e.student]).sort(), [['email', ''], ['phone', 'Dev Patel'], ['phone', 'Riya Sen']]);
+    assert.deepEqual(list.map((e) => [e.field, e.student]).sort(), [['email', 'Aman'], ['phone', 'Dev Patel'], ['phone', 'Riya Sen']]);
     assert.ok(list.every((e) => e.finder.email === 'finder@example.com'), 'all found by the same person');
 
     // A number from the job post, or copied from the same company's other job (known): nobody's points.
+    await put({ job: String(job._id), field: 'phone', value: '080-4000-1111', student: 'Riya Sen', add: true });
     await put({ job: String(job._id), field: 'phone', value: '080-4000-1111', student: 'Riya Sen', status: 'cv-shared' });
     await Activity.create({
       at: new Date(), actor: { userId: 'u_copier', email: 'copier@example.com', name: '', role: 'PLACEMENT_STAFF' }, action: 'added',
       job: { id: job._id, set: 'filtered', title: job.title, company: job.company, course: job.course },
       changes: [{ field: 'phone', change: 'added', before: [], after: ['98111 00000'], added: ['98111 00000'], removed: [], known: ['98111 00000'] }],
     });
+    await put({ job: String(job._id), field: 'phone', value: '98111 00000', student: 'Riya Sen', add: true });
     await put({ job: String(job._id), field: 'phone', value: '98111 00000', student: 'Riya Sen', status: 'cv-shared' });
     list = await events();
     assert.deepEqual(list.filter((e) => !e.finder).map((e) => [e.value, e.addedAt != null]).sort(), [['080-4000-1111', false], ['98111 00000', true]]);
@@ -1359,12 +1360,13 @@ test('the CVs shared, for points: once per call, on the day the CV was shared, c
   }
 });
 
-test('saved at the same moment: a student and their remark are both kept; two students both get the number', async () => {
+test('assign before review; two students both get the number', async () => {
   const job2 = await Job.findOne({ fingerprint: 'f2' }).lean();
   const put = (body) =>
-    fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:caller@example.com' }, body: JSON.stringify({ job: String(job2._id), field: 'phone', value: '98450 12345', ...body }) });
+    fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ADMIN:caller@example.com' }, body: JSON.stringify({ job: String(job2._id), field: 'phone', value: '98450 12345', ...body }) });
   const followUps = async () => (await ContactOutcome.find({ job: job2._id, field: 'phone' }).sort({ student: 1 }).lean()).map((o) => [o.student, o.status ?? '']);
-  const [a, b] = await Promise.all([put({ student: 'Neha Verma', add: true }), put({ student: 'Neha Verma', status: 'cv-shared' })]);
+  const a = await put({ student: 'Neha Verma', add: true });
+  const b = await put({ student: 'Neha Verma', status: 'cv-shared' });
   assert.deepEqual([a.status, b.status], [200, 200]);
   assert.deepEqual(await followUps(), [['Neha Verma', 'cv-shared']], 'one follow-up, with the remark');
   assert.ok((await Job.findById(job2._id).lean()).manual.assignedTo.includes('Neha Verma'));
@@ -1567,11 +1569,12 @@ test('Busy and Switched off are remarks: saved, recorded in words, shown in the 
     return { status: res.status, body: await res.json() };
   };
   try {
-    let res = await put({ value: '94000 00001', status: 'busy' });
+    await put({ value: '94000 00001', student: 'Anita', add: true });
+    let res = await put({ value: '94000 00001', student: 'Anita', status: 'busy' });
     assert.deepEqual([res.status, res.body.outcome.status], [200, 'busy']);
     let entry = await Activity.findOne({ 'job.id': job._id }).sort({ at: -1, _id: -1 }).lean();
     assert.deepEqual(entry.changes.map((c) => [c.field, c.after]), [['contactRemark', ['Busy']]]);
-    res = await put({ value: '94000 00001', status: 'switched-off' });
+    res = await put({ value: '94000 00001', student: 'Anita', status: 'switched-off' });
     assert.equal(res.body.outcome.status, 'switched-off');
     entry = await Activity.findOne({ 'job.id': job._id }).sort({ at: -1, _id: -1 }).lean();
     assert.deepEqual(entry.changes.map((c) => [c.field, c.before, c.after]), [['contactRemark', ['Busy'], ['Switched off']]]);
@@ -1630,7 +1633,7 @@ test('review board: each number with each student it was given to (or with feedb
     firstSeenAt: new Date(Date.now() - HOUR), lastSeenAt: new Date(Date.now() - HOUR), primaryPlatform: 'Naukri', platforms: ['Naukri'],
     sourceKeys: ['RV:1'], foundPhones: ['+91 90000 11111'],
   });
-  const caller = 'PLACEMENT_STAFF:caller2@example.com';
+  const caller = 'ADMIN:caller2@example.com';
   const outcome = async (body) => {
     const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${caller}` }, body: JSON.stringify({ job: String(job._id), ...body }) });
     assert.equal(res.status, 200, JSON.stringify(body));
@@ -1642,13 +1645,13 @@ test('review board: each number with each student it was given to (or with feedb
     assert.equal((await putAs(job._id, { ...empty, phone: ['93000 00001', '93000 00002'], email: ['hr@review.in'] }, 'RESEARCH_TEAM:finder@example.com')).status, 200);
     // Given out and called today.
     await outcome({ field: 'phone', value: '93000 00001', student: 'Riya' });
-    await outcome({ field: 'phone', value: '93000 00001', status: 'cv-shared' });
+    await outcome({ field: 'phone', value: '93000 00001', student: 'Riya', status: 'cv-shared' });
     // ...and to a second student, whose call has a remark of its own.
     await outcome({ field: 'phone', value: '93000 00001', student: 'Sam', add: true });
     await outcome({ field: 'phone', value: '93000 00001', student: 'Sam', status: 'dnp' });
     await outcome({ field: 'email', value: 'hr@review.in', student: 'Aman' });
     await outcome({ field: 'phone', value: '90000 11111', student: 'Neha' });
-    await outcome({ field: 'phone', value: '90000 11111', status: 'other', note: 'Out of service' });
+    await outcome({ field: 'phone', value: '90000 11111', student: 'Neha', status: 'other', note: 'Out of service' });
     // Given out, then taken back: not given out.
     await outcome({ field: 'phone', value: '98888 77777', student: 'Dev' });
     await outcome({ field: 'phone', value: '98888 77777', student: 'Dev', remove: true });
@@ -1662,7 +1665,7 @@ test('review board: each number with each student it was given to (or with feedb
       changes: [{ field: 'contactStudent', change: 'added', before: [], after: ['Kiran'], added: ['Kiran'], removed: [], contact: { field: 'email', value: 'old@review.in' } }],
     });
     await ContactOutcome.create({ job: job._id, field: 'email', key: 'old@review.in', value: 'old@review.in', student: 'Kiran', updatedAt: old });
-    await outcome({ field: 'email', value: 'old@review.in', status: 'wrong' }); // a remark alone: the only student's
+    await outcome({ field: 'email', value: 'old@review.in', student: 'Kiran', status: 'wrong' }); // a remark alone: the only student's
 
     const today = await review('days=1');
     const mine = today.rows.filter((r) => String(r.job.id) === String(job._id));
@@ -1728,7 +1731,7 @@ test("one number at a company's openings (a role posted city by city): given out
   const put = async (body) => {
     const res = await fetch(`${base}/outcomes`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:caller3@example.com' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ADMIN:caller3@example.com' },
       body: JSON.stringify({ field: 'phone', value: '94000 00001', ...body }),
     });
     return { status: res.status, body: await res.json() };
@@ -1778,9 +1781,9 @@ test("one number at a company's openings (a role posted city by city): given out
     assert.deepEqual([await callsAt(science), await Activity.countDocuments()], [[], records + 3]);
     res = await put({ job: id(science), student: 'kabir', add: true, again: true });
     assert.deepEqual([res.status, await callsAt(science)], [200, [['kabir', '']]]);
-    // A remark that would give it to them first is asked about too; a student without it anywhere is not.
+    // The student must have it at this opening.
     res = await put({ job: id(later), student: 'KABIR', status: 'dnp' });
-    assert.deepEqual([res.status, res.body.error], [409, 'Kabir already has this number (Multi City Co: Nagpur, Pune, Delhi).']);
+    assert.equal(res.status, 400);
     assert.equal((await put({ job: id(later), student: 'Sana', add: true })).status, 200);
     assert.equal((await put({ job: id(delhi), student: 'Riya', add: true })).status, 200);
 
@@ -1852,8 +1855,8 @@ test('Found by: needed when HR contact details are added or changed, one of the 
   let [entry] = await Activity.find({ 'job.id': job._id }).sort({ at: -1 }).limit(1).lean();
   assert.deepEqual(entry.changes.map((c) => [c.field, c.change, c.after]), [['phone', 'added', ['93456 79001']], ['foundBy', 'added', ['Apollo']]]);
 
-  // A note or a student alone, sent without it: fine, and the one stored stays.
-  res = await put({ phone: ['93456 79001'], remarks: 'Call after 5', assignedTo: ['Riya'] });
+  // A note alone, sent without it: fine, and the one stored stays.
+  res = await put({ phone: ['93456 79001'], remarks: 'Call after 5' });
   assert.equal(res.status, 200);
   assert.equal((await Job.findById(job._id).lean()).manual.foundBy, 'apollo');
   // Another number, without saying: the stored one counts; then changed to SignalHire (recorded).
@@ -1907,7 +1910,7 @@ test("a save from a page opened earlier keeps what others saved since: only that
   const latest = async () => (await Activity.find({ 'job.id': job._id }).sort({ at: -1, _id: -1 }).lean())[0];
   const vanshika = 'RESEARCH_TEAM:vanshika@example.com';
   const shubhangi = 'RESEARCH_TEAM:shubhangi@example.com';
-  const neha = 'STUDENT_MANAGEMENT:neha@example.com';
+  const neha = 'PLACEMENT_STAFF:neha@example.com';
   // A page's details as the dashboard's editor starts from them (ContactForm draftFrom): an empty list is one empty box.
   const pageOf = (c) => ({
     hrName: c.hrNames.length ? c.hrNames : [''], hrProfile: c.hrProfiles.length ? c.hrProfiles : [''], foundBy: c.foundBy,
@@ -1926,7 +1929,8 @@ test("a save from a page opened earlier keeps what others saved since: only that
   // 4:11 pm: Shubhangi adds two emails; 4:18 pm: Neha assigns the job to Sourabh (each from a fresh page).
   let fresh = await save(vanshikasPage, { email: ['first@stale.example', 'ashish@stale.example', 'chandan@stale.example'] }, shubhangi);
   assert.equal(fresh.status, 200);
-  fresh = await save(pageOf(fresh.body.contact), { assignedTo: ['sourabh'] }, neha);
+  fresh = await fetch(base + '/opening-outcomes', { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + neha },
+    body: JSON.stringify({ job: job._id, field: 'email', value: 'first@stale.example', student: 'sourabh', add: true }) });
   assert.equal(fresh.status, 200);
 
   // 4:24 pm: Vanshika adds nine emails on the page she opened at 3:48: Shubhangi's emails and Sourabh stay.
@@ -1974,5 +1978,224 @@ test("a save from a page opened earlier keeps what others saved since: only that
   const replaced = await put({ foundBy: 'linkedin', phone: ['9581912324'], email: ['only@stale.example'], assignedTo: ['sourabh'], remarks: '' }, vanshika);
   assert.equal(replaced.status, 200);
   assert.equal((await stored()).email, 'only@stale.example');
-  await Promise.all([Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
+  await Promise.all([ContactOutcome.deleteMany({ job: job._id }), Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
+});
+
+
+test('performance emails include the full opening assignment state outside the selected period', async () => {
+  const emails = Array.from({ length: 5 }, (_, i) => `hr${i}@email-threshold.example`);
+  const job = await Job.create({ fingerprint: 'email-threshold', title: 'Data Analyst', company: 'Email Threshold', course: 'data-analyst', firstSeenAt: new Date(), lastSeenAt: new Date(), sourceKeys: ['ET:1'], primaryPlatform: 'Naukri', platforms: ['Naukri'] });
+  try {
+    const saved = await fetch(`${base}/jobs/${job._id}/follow-up`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: emails, foundBy: 'naukri' }) });
+    assert.equal(saved.status, 200);
+    for (const value of emails.slice(0, 2)) {
+      const res = await fetch(`${base}/outcomes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ job: String(job._id), field: 'email', value, student: 'Student', add: true }) });
+      assert.equal(res.status, 200);
+    }
+    // Four emails were added earlier, so only one email appears in this day's report.
+    await Activity.updateMany({ 'job.id': job._id }, { $set: { at: new Date(Date.now() - 72 * HOUR) } });
+    await Activity.create({ at: new Date(), actor: TESTER, action: 'added', job: { id: job._id, set: 'filtered', title: job.title, company: job.company, course: job.course }, changes: [{ field: 'email', change: 'added', before: [], after: [emails[4]], added: [emails[4]], removed: [] }] });
+    const report = await (await fetch(`${base}/performance?days=1`)).json();
+    const rows = report.rows.filter((r) => String(r.job.id) === String(job._id));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].emailAssignments.length, 5);
+    assert.equal(rows[0].emailAssignments.filter((e) => e.assigned).length, 2);
+    assert.deepEqual(rows[0].outcomes, []);
+  } finally {
+    await Promise.all([Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id }), ContactOutcome.deleteMany({ job: job._id })]);
+  }
+});
+
+
+test('Review board: assign a remarked contact to another student without changing either history', async () => {
+  const job = await Job.create({
+    fingerprint: 'review-add-student-history', title: 'Data Analyst', company: 'Review Assignment Test', primaryPlatform: 'Indeed',
+    course: 'data-analyst', cities: ['Pune'], firstSeenAt: new Date(), lastSeenAt: new Date(),
+    manual: { phone: '93999 00123', phoneKeys: ['9399900123'], email: 'hr@review-assignment.example' },
+  });
+  const put = async (body, auth = 'ADMIN:second@example.com') => {
+    const response = await fetch(`${base}/outcomes`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth}` },
+      body: JSON.stringify({ job: String(job._id), ...body }),
+    });
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result;
+  };
+  try {
+    for (const [field, value] of [['phone', '93999 00123'], ['email', 'hr@review-assignment.example']]) {
+      const contact = { field, value };
+      await put({ ...contact, student: 'First Student', add: true }, 'ADMIN:first@example.com');
+      await put({ ...contact, student: 'First Student', status: 'dnp' });
+      await put({ ...contact, student: 'First Student', status: 'other', note: 'Call after 5 pm' });
+      const before = await ContactOutcome.findOne({ job: job._id, field, student: 'First Student' }).lean();
+      const earlierActivity = await Activity.find({ 'job.id': job._id }).sort({ _id: 1 }).lean();
+
+      // The Review board sends an addition only, with no old remark or replacement student list.
+      const added = await put({ ...contact, student: 'Second Student', add: true });
+      assert.deepEqual(added.outcomes.map((outcome) => [outcome.student, outcome.status, outcome.note]), [
+        ['First Student', 'other', 'Call after 5 pm'], ['Second Student', '', ''],
+      ]);
+      assert.deepEqual(added.outcomes[1].history, [], 'the new student starts with their own empty history');
+      assert.deepEqual(await ContactOutcome.findById(before._id).lean(), before, 'the old record is untouched, including its timestamps');
+      assert.deepEqual(await Activity.find({ _id: { $in: earlierActivity.map((entry) => entry._id) } }).sort({ _id: 1 }).lean(), earlierActivity);
+
+      await put({ ...contact, student: 'Second Student', status: 'busy' });
+      await put({ ...contact, student: 'Second Student', status: 'other', note: 'Send CV tomorrow' });
+      const second = await ContactOutcome.findOne({ job: job._id, field, student: 'Second Student' }).lean();
+      assert.deepEqual(second.history.map(({ status, note }) => [status, note]), [['busy', ''], ['other', 'Send CV tomorrow']]);
+      assert.deepEqual(await ContactOutcome.findById(before._id).lean(), before, 'new remarks never touch the previous student');
+
+      await put({ ...contact, student: 'second student', add: true });
+      assert.deepEqual(await ContactOutcome.findById(second._id).lean(), second, 'repeated assignment preserves the new history too');
+      const review = await (await fetch(`${base}/review?days=1`)).json();
+      const rows = review.rows.filter((row) => row.job.id === String(job._id) && row.field === field);
+      assert.equal(rows.length, 2, 'the Review board shows one independent row per student');
+      assert.deepEqual(rows.map((row) => [row.student, row.now.note, row.now.history.length, row.withStudents]).sort(), [
+        ['First Student', 'Call after 5 pm', 2, 2], ['Second Student', 'Send CV tomorrow', 2, 2],
+      ]);
+      assert.deepEqual(new Set((await Job.findById(job._id).lean()).manual.assignedTo), new Set(['First Student', 'Second Student']));
+    }
+  } finally {
+    await Promise.all([Job.deleteOne({ _id: job._id }), ContactOutcome.deleteMany({ job: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
+  }
+});
+
+
+test('one starred phone or email per opening: persists, replaces, removes, validates and leaves HR details intact', async () => {
+  for (const model of [Job, NonFilteredJob]) {
+    const job = await model.create({ fingerprint: `star-${model.modelName}`, title: 'Star Analyst', company: 'Star Contacts', course: 'data-analyst', firstSeenAt: new Date(), lastSeenAt: new Date(), primaryPlatform: 'Naukri', platforms: ['Naukri'], sourceKeys: [`STAR:${model.modelName}`], foundPhones: ['+91 98450 19283'], manual: { email: 'one@star.example, two@star.example', remarks: 'Keep this note', assignedTo: ['Student'], foundBy: 'naukri' } });
+    const put = (body, authorization) => fetch(`${base}/jobs/${job._id}/starred-contact`, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(authorization ? { Authorization: authorization } : {}) }, body: JSON.stringify(body) });
+    try {
+      const original = (await model.findById(job._id).lean()).manual;
+      let response = await put({ field: 'phone', value: '09845019283' });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).starredContact, { field: 'phone', key: '9845019283' });
+      response = await put({ field: 'email', value: 'TWO@STAR.EXAMPLE' });
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).starredContact, { field: 'email', key: 'two@star.example' });
+      // A stale menu removing the previous phone must not erase the newer email star.
+      response = await put({ field: 'phone', value: '9845019283', remove: true });
+      assert.equal((await response.json()).starredContact.key, 'two@star.example');
+      const list = await (await fetch(`${base}/jobs?id=${job._id}&view=all`)).json();
+      assert.equal(list.items[0].starredContact.key, 'two@star.example');
+      assert.deepEqual((await model.findById(job._id).lean()).manual, original);
+      assert.equal((await put({ field: 'email', value: 'absent@star.example' })).status, 400);
+      assert.equal((await put({ field: 'remarks', value: 'Keep this note' })).status, 400);
+      assert.equal((await put({ field: 'email', value: '' })).status, 400);
+      assert.equal((await put({ field: 'email', value: 'one@star.example', remove: 'yes' })).status, 400);
+      assert.equal((await put({ field: 'email', value: 'one@star.example' }, 'Bearer expired')).status, 401);
+      // Editing ordinary details never resets the independently stored star.
+      response = await fetch(`${base}/jobs/${job._id}/follow-up`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: ['one@star.example', 'two@star.example'], remarks: 'Updated note', foundBy: 'naukri' }) });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).starredContact.key, 'two@star.example');
+      response = await put({ field: 'email', value: 'two@star.example', remove: true });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).starredContact, undefined);
+    } finally {
+      await Promise.all([model.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id })]);
+    }
+  }
+  const missing = await fetch(`${base}/jobs/000000000000000000000000/starred-contact`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ field: 'phone', value: '9845019283' }) });
+  assert.equal(missing.status, 404);
+});
+
+test('dashboard API enforces section access on direct requests, exports and writes', async () => {
+  for (const role of ['ADMIN', 'SUPER_ADMIN', 'PLACEMENT_STAFF', 'RESEARCH_TEAM', 'STUDENT_MANAGEMENT', 'PRE_PLACEMENT_STAFF']) {
+    const headers = { Authorization: `Bearer ${role}:access@example.com` };
+    const admin = ['ADMIN', 'SUPER_ADMIN'].includes(role);
+    const jobs = admin || ['RESEARCH_TEAM', 'PLACEMENT_STAFF'].includes(role);
+    const performance = admin || role === 'RESEARCH_TEAM';
+    for (const [path, allowed] of [['meta', true], ['summary', true], ['jobs', jobs], ['jobs.csv', jobs], ['student-suggestions', jobs], ['opening-contacts', jobs], ['opening-retries', jobs], ['performance', performance], ['partners', admin], ['partners.csv', admin], ['review', admin], ['activity', admin], ['added-jobs', admin], ['incoming-calls', admin], ['course/data-science', admin], ['role-jobs?role=sre', admin]]) {
+      const response = await fetch(`${base}/${path}`, { headers });
+      assert.equal(response.status, allowed ? 200 : 403, `${role} ${path}`);
+    }
+    if (!admin) {
+      for (const path of ['chat/conversations', 'interviews', 'incoming-calls/hot']) assert.equal((await fetch(`${base}/${path}`, { headers })).status, 403);
+      assert.equal((await fetch(`${base}/incoming-calls`, { headers, method: 'POST' })).status, 403);
+    }
+    if (!jobs) assert.equal((await fetch(base + '/opening-outcomes', { headers, method: 'PUT' })).status, 403);
+    if (!performance) assert.equal((await fetch(`${base}/outcomes`, { headers, method: 'PUT' })).status, 403);
+  }
+  for (const path of ['summary', 'jobs', 'partners.csv']) assert.equal((await fetch(`${base}/${path}`, { headers: { Authorization: 'Bearer expired' } })).status, 401);
+});
+
+test('opening reviews cover current posted and manual contacts and retry yesterday until called again', async () => {
+  const job = await Job.create({
+    fingerprint: 'review-opening', title: 'Review Analyst', company: 'Review Contacts', course: 'data-analyst',
+    firstSeenAt: new Date(), lastSeenAt: new Date(), primaryPlatform: 'Naukri', platforms: ['Naukri'],
+    sourceKeys: ['REVIEW:opening'], foundPhones: ['9845099881'], manual: { email: 'one@review.example, TWO@review.example, two@review.example' },
+  });
+  const headers = { Authorization: 'Bearer PLACEMENT_STAFF:staff@example.com', 'Content-Type': 'application/json' };
+  const put = (body) => fetch(base + '/opening-outcomes', { method: 'PUT', headers,
+    body: JSON.stringify({ job: job._id, field: 'phone', value: '9845099881', student: 'Review Student', ...body }) });
+  const rows = async (path) => (await (await fetch(base + '/' + path, { headers })).json()).rows;
+  const contacts = () => rows('opening-contacts?view=all&id=' + job._id);
+  const retries = async () => (await rows('opening-retries')).filter((r) => r.job.id === String(job._id));
+  try {
+    assert.deepEqual((await contacts()).map((r) => r.key), ['9845099881', 'one@review.example', 'two@review.example']);
+    const filtered = 'opening-contacts?days=7&company=Review%20Contacts&limit=1';
+    assert.equal((await rows(filtered)).length, 3);
+    assert.equal((await rows(filtered + '&course=data-science')).length, 0);
+    assert.equal((await put({ add: true, value: '9845099882' })).status, 400);
+    assert.equal((await put({ add: true })).status, 200);
+    assert.equal((await put({ status: 'dnp' })).status, 200);
+    assert.equal((await contacts())[0].outcomes[0].status, 'dnp');
+    assert.equal((await retries()).length, 0);
+    await Activity.updateMany({ 'job.id': job._id }, { $set: { at: new Date(Date.now() - 86400000) } });
+    assert.equal((await retries())[0]?.feedback.status, 'dnp');
+    assert.equal((await put({ status: 'busy' })).status, 200);
+    assert.equal((await retries()).length, 0);
+  } finally {
+    await Promise.all([Job.deleteOne({ _id: job._id }), Activity.deleteMany({ 'job.id': job._id }), ContactOutcome.deleteMany({ job: job._id })]);
+  }
+});
+
+test('assign first, archive on removal, and never transfer reviews to a later assignment', async () => {
+  const job = await Job.findOne({ fingerprint: 'f2' }).lean();
+  const contact = { job: job._id, field: 'email', value: 'careers@company2.in' };
+  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer PLACEMENT_STAFF:staff@example.com' };
+  const put = (student, fields) => fetch(base + '/opening-outcomes', { method: 'PUT', headers, body: JSON.stringify({ ...contact, student, ...fields }) });
+  const history = async () => (await fetch(base + '/assignment-history?job=' + job._id + '&field=email&key=' + contact.value, { headers })).json();
+  for (const name of ['Chirag(low budget)', 'Rimjhim (apply on careers)', 'Anita D.N.P.', 'Aman CV shared', 'Busy', 'Anita - Others', 'Switched off']) {
+    assert.equal((await put(name, { add: true })).status, 400, name);
+  }
+  assert.equal((await put('Anita', { status: 'dnp' })).status, 400);
+  assert.equal((await put('Anita', { add: true, status: 'dnp' })).status, 400);
+  assert.equal((await put('Anita', { add: true })).status, 200);
+  await put('Anita', { status: 'dnp' });
+  await put('Anita', { status: 'other', note: 'Low budget' });
+  const shared = await (await put('Riya', { add: true })).json();
+  assert.deepEqual(shared.outcomes.map((o) => [o.student, o.status]), [['Anita', 'other'], ['Riya', '']]);
+  await put('Riya', { status: 'cv-shared' });
+  assert.equal((await put('Anita', { remove: true })).status, 200);
+  assert.equal((await put('Anita', { status: 'busy' })).status, 400);
+  const next = await (await put('Anita', { add: true })).json();
+  assert.deepEqual(next.outcomes.map((o) => [o.student, o.status]), [['Riya', 'cv-shared'], ['Anita', '']]);
+  const [past] = await history();
+  assert.equal(past.student, 'Anita');
+  assert.ok(past.assignedAt && past.endedAt);
+  assert.equal(past.assignedBy.email, 'staff@example.com');
+  assert.deepEqual(past.history.map((h) => [h.status, h.note, h.by.email]), [['dnp', '', 'staff@example.com'], ['other', 'Low budget', 'staff@example.com']]);
+  await put('Anita', { remove: true });
+  await put('Riya', { remove: true });
+});
+
+test('LMS student suggestions and assignments use the same verified names', async () => {
+  const job = await Job.findOne({ fingerprint: 'f2' }).lean();
+  const users = [{ fullName: 'Leena Sen' }, { fullName: 'Legacy (DNP)' }];
+  const lms = { db: async () => ({ collection: () => ({ find: () => ({ toArray: async () => users }) }) }) };
+  const app = createApp({ identify: fakeIdentify, lms }).listen(0);
+  const api = 'http://localhost:' + app.address().port + '/api/';
+  const put = (student, fields) => fetch(api + 'outcomes', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ job: job._id, field: 'email', value: 'careers@company2.in', student, ...fields }) });
+  try {
+    assert.deepEqual(await (await fetch(api + 'student-suggestions')).json(), ['Leena Sen']);
+    assert.equal((await put('Leena try tomorrow', { add: true })).status, 400);
+    const result = await (await put('leena sen', { add: true })).json();
+    assert.equal(result.outcomes[0].student, 'Leena Sen');
+    assert.equal((await put('Leena Sen', { remove: true })).status, 200);
+  } finally {
+    app.close();
+  }
 });

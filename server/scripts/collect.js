@@ -173,6 +173,7 @@ try {
         limit: config.naukriDetails.limit,
         days: config.naukriDetails.days,
         runId: run._id,
+        sets: ['kept'],
       });
     } catch (err) {
       console.log(`  Naukri job pages not read: ${err.message} (the collection itself is saved; the next run reads them).`);

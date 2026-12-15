@@ -6,7 +6,7 @@ import { addedJobReason, EXCLUDED_COMPANIES, overExperienceText, underExperience
 import { enabledSources } from '../config/sources.js';
 import { Activity, CollectorRun, ContactOutcome, IncomingCall, Job, NonFilteredJob, STUDENT_COLLATION } from '../models.js';
 import { contactChanges, overallAction } from '../activity.js';
-import { contactKey, parseOutcomeInput, remarkChange, remarkHistory, remarkOf, REMARKS, studentChange } from '../outcomes.js';
+import { contactKey, parseOutcomeInput, remarkChange, remarkHistory, remarkOf, REMARKS, studentChange, validStudentName } from '../outcomes.js';
 import { POINTS } from '../points.js';
 import { requirePermission } from '../auth.js';
 import { HIDDEN_CITIES, SKILL_NAMES, companyGroupOf, companyKey, phoneKey, shownCities } from '../normalize.js';
@@ -271,7 +271,7 @@ const runSummary = (run) =>
     ],
   };
 
-router.get('/meta', wrap(async (req, res) => {
+router.get('/meta', requirePermission('view'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const since = new Date(Date.now() - 30 * DAY_MS);
   const [run, cities, platforms, oldest, newest] = await Promise.all([
@@ -308,7 +308,7 @@ router.get('/meta', wrap(async (req, res) => {
 // New jobs per course in the chosen window, plus the window before it for "vs previous" (empty when
 // the two can't be compared fairly: see collectedEveryDay), and how many of the window's jobs have HR
 // details (withHrDetails: the job list's test, so ?hr=some lists exactly those and ?hr=none the rest).
-router.get('/summary', wrap(async (req, res) => {
+router.get('/summary', requirePermission('view'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const { days, anchor, start, end, from, to } = await periodRange(req.query, 1);
   const prevStart = new Date(start.getTime() - days * DAY_MS);
@@ -327,7 +327,7 @@ router.get('/summary', wrap(async (req, res) => {
 }));
 
 // New jobs per platform and course. Each job counts once, under its primary platform.
-router.get('/platforms', wrap(async (req, res) => {
+router.get('/platforms', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const range = await periodRange(req.query, 1);
   const { days } = range;
@@ -349,7 +349,7 @@ router.get('/platforms', wrap(async (req, res) => {
 }));
 
 // New jobs per IST day and course, with every day present (zeros included).
-router.get('/trends', wrap(async (req, res) => {
+router.get('/trends', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const range = await periodRange(req.query, 30);
   const { days } = range;
@@ -384,7 +384,7 @@ router.get('/trends', wrap(async (req, res) => {
 }));
 
 // Top companies, cities, experience levels and skills in the window.
-router.get('/insights', wrap(async (req, res) => {
+router.get('/insights', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const range = await periodRange(req.query, 7);
   const { days } = range;
@@ -441,7 +441,7 @@ router.get('/insights', wrap(async (req, res) => {
 
 // Everything about one course's new jobs in the window: totals, where they came from, how old the
 // postings were when found, how fresh the data is, and the usual breakdowns.
-router.get('/course/:id', wrap(async (req, res) => {
+router.get('/course/:id', requirePermission('all-sections'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const course = COURSES.find((c) => c.id === req.params.id);
   if (!course) return res.status(404).json({ error: 'Unknown course' });
@@ -521,7 +521,7 @@ router.get('/course/:id', wrap(async (req, res) => {
 
 // For one course and period: which skill the course doesn't teach (COURSES[].teaches) would let
 // students match the most additional postings (counts from skillGaps.js), and where the postings came from.
-router.get('/skill-gaps', wrap(async (req, res) => {
+router.get('/skill-gaps', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const course = COURSES.find((c) => c.id === req.query.course);
   if (!course) return res.status(404).json({ error: 'Unknown course.' });
@@ -579,7 +579,7 @@ async function partnerList(J = Job) {
   const range = await dayRange(PARTNER_DAYS);
   const jobs = await J.find(
     { firstSeenAt: { $gte: range.start, $lt: range.end }, company: { $nin: [null, ''] } },
-    { _id: 0, company: 1, course: 1, cities: 1, firstSeenAt: 1, foundPhones: 1, foundEmails: 1, manual: 1 },
+    { _id: 0, company: 1, course: 1, cities: 1, firstSeenAt: 1, foundPhones: 1, foundEmails: 1, manual: 1, primaryPlatform: 1 },
   ).lean();
   const first = jobs.length ? new Date(Math.min(...jobs.map((j) => j.firstSeenAt.getTime()))) : null;
   return {
@@ -593,9 +593,9 @@ async function partnerList(J = Job) {
   };
 }
 
-router.get('/partners', wrap(async (req, res) => res.json(await partnerList(jobsFor(req)))));
+router.get('/partners', requirePermission('all-sections'), wrap(async (req, res) => res.json(await partnerList(jobsFor(req)))));
 
-router.get('/partners.csv', wrap(async (req, res) => {
+router.get('/partners.csv', requirePermission('all-sections'), wrap(async (req, res) => {
   const list = await partnerList(jobsFor(req));
   const header = ['Company', 'Openings', ...COURSES.map((c) => c.name), 'Cities', 'Last posted (IST)', 'HR phones', 'HR emails'];
   const lines = list.partners.map((p) =>
@@ -621,7 +621,7 @@ router.get('/partners.csv', wrap(async (req, res) => {
 // The openings of one role (config/roleBoxes.js) found in the period, in the view's set (Filtered; with
 // ?view=nonfiltered the Non-filtered jobs, each with its leftOutBy; with ?view=all both), newest first.
 // ?role=sre, ?days= or ?from=&to=, ?page=, ?limit= (at most 100). Also how many each set has. Signed in only.
-router.get('/role-jobs', requirePermission('view'), wrap(async (req, res) => {
+router.get('/role-jobs', requirePermission('all-sections'), wrap(async (req, res) => {
   const role = ROLE_BOXES.find((r) => r.id === req.query.role);
   if (!role) return res.status(400).json({ error: `role must be one of: ${ROLE_BOXES.map((r) => r.id).join(', ')}.` });
   const range = await periodRange(req.query, 1);
@@ -666,7 +666,7 @@ router.get('/role-jobs', requirePermission('view'), wrap(async (req, res) => {
 // ?all=1: kept and left-out jobs together (the search box), else the view's set. Signed in only.
 const COMPANY_JOBS_MAX = 300;
 
-router.get('/companies/jobs', requirePermission('view'), wrap(async (req, res) => {
+router.get('/companies/jobs', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const key = String(req.query.key ?? '').trim();
   if (!key || key.length > 200) return res.status(400).json({ error: 'key must be a company key.' });
   const days = req.query.days ? clampDays(req.query.days, PARTNER_DAYS, 90) : null;
@@ -694,24 +694,24 @@ router.get('/companies/jobs', requirePermission('view'), wrap(async (req, res) =
 
 // The search box on the dashboard: companies, HR names, phone numbers and emails, in kept and left-out
 // jobs alike (search.js). ?q= at least 2 letters or 3 digits. Signed in only.
-router.get('/search', requirePermission('view'), wrap(async (req, res) => {
+router.get('/search', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   res.json(await searchEverything(String(req.query.q ?? ''), { fields: SIGNED_IN_JOB_FIELDS }));
 }));
 
 // ---------- Job lists ----------
 
 // addedBy: who added the job by hand (src/addedJobs.js): their name and when, never their Clerk user id. Their email
-// only on the routes that need a sign-in (SIGNED_IN_JOB_FIELDS): /jobs and /jobs.csv don't, yet.
+// only in SIGNED_IN_JOB_FIELDS. The jobs list and its CSV omit it.
 const JOB_FIELDS = {
   title: 1, company: 1, course: 1, cities: 1, experienceMin: 1, experienceMax: 1,
   experienceText: 1, experienceBand: 1, salaryText: 1, skills: 1, postedAt: 1, firstSeenAt: 1,
-  primaryPlatform: 1, platforms: 1, links: 1, foundPhones: 1, foundEmails: 1, manual: 1, leftOutBy: 1,
+  primaryPlatform: 1, platforms: 1, links: 1, foundPhones: 1, foundEmails: 1, manual: 1, starredContact: 1, leftOutBy: 1,
   'addedBy.name': 1, 'addedBy.at': 1,
 };
 const SIGNED_IN_JOB_FIELDS = { ...JOB_FIELDS, 'addedBy.email': 1 };
 const JOB_SORT = { firstSeenAt: -1, postedAt: -1, _id: 1 };
 
-router.get('/jobs', wrap(async (req, res) => {
+router.get('/jobs', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const range = await periodRange(req.query, 1);
   const { days } = range;
@@ -791,6 +791,11 @@ export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob,
     if (merged.error) return { status: 409, error: `${merged.error} ${CHANGED_MEANWHILE}` };
     value = merged.value;
   }
+  const assigned = current.manual?.assignedTo ?? [];
+  if (value.assignedTo?.length && JSON.stringify(value.assignedTo) !== JSON.stringify(assigned)) {
+    return { status: 400, error: 'Use Review contacts to assign a student to a phone number or email.' };
+  }
+  value = { ...value, assignedTo: assigned };
   const owner = await findPhoneOwner(value.phoneKeys, current);
   if (owner) return phoneTaken(owner, value.phone);
 
@@ -826,13 +831,16 @@ export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob,
   const undoRecord = () => (entry ? Activity.deleteOne({ _id: entry._id }).catch((err) => console.error(`Could not remove activity ${entry._id}: ${err.message}`)) : null);
   let job;
   try {
-    job = await model.findByIdAndUpdate(id, update, { returnDocument: 'after', projection: SIGNED_IN_JOB_FIELDS }).lean();
+    job = await model.findOneAndUpdate({
+      _id: id, 'manual.assignedTo': current.manual?.assignedTo ?? { $exists: false },
+    }, update, { returnDocument: 'after', projection: SIGNED_IN_JOB_FIELDS }).lean();
   } catch (err) {
     await undoRecord();
     throw err;
   }
   if (!job) {
     await undoRecord();
+    if (await model.exists({ _id: id })) return { status: 409, error: CHANGED_MEANWHILE };
     return { status: 404, error: JOB_GONE };
   }
   let row;
@@ -844,6 +852,31 @@ export async function saveFollowUp(id, value, person, via, { copiedFrom, newJob,
   }
   return { job: row, known };
 }
+
+// One preferred contact per opening, kept independently of edits to HR details.
+router.put('/jobs/:id/starred-contact', requirePermission('edit-hr-details'), express.json({ limit: '2kb' }), wrap(async (req, res) => {
+  if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ error: JOB_GONE });
+  const { field, value, remove } = req.body ?? {};
+  if (!['phone', 'email'].includes(field) || typeof value !== 'string' || !value.trim() || value.length > 200 || (remove !== undefined && typeof remove !== 'boolean')) {
+    return res.status(400).json({ error: 'Choose a phone number or email from this opening.' });
+  }
+  const key = contactKey(field, value);
+  for (const model of [Job, NonFilteredJob]) {
+    const job = await model.findById(req.params.id).lean();
+    if (!job) continue;
+    const contact = contactView(job);
+    if (!contact[field].split(/[,;\n]+/).some((v) => contactKey(field, v) === key)) {
+      return res.status(400).json({ error: 'This contact is no longer on the opening. Reload and try again.' });
+    }
+    // Removing an old selection cannot clear a different contact starred by another person.
+    const filter = remove ? { _id: job._id, 'starredContact.field': field, 'starredContact.key': key } : { _id: job._id };
+    await model.updateOne(filter, remove ? { $unset: { starredContact: 1 } } : { $set: { starredContact: { field, key } } });
+    const saved = await model.findById(job._id, SIGNED_IN_JOB_FIELDS).lean();
+    if (!saved) return res.status(404).json({ error: JOB_GONE });
+    return res.json(jobRow(saved));
+  }
+  return res.status(404).json({ error: JOB_GONE });
+}));
 
 // The HR details typed in for one job, from its details window. Only a signed-in person whose role may edit HR
 // details (src/auth.js).
@@ -910,7 +943,7 @@ router.post('/jobs/:id/copy-hr', requirePermission('edit-hr-details'), express.j
 // The first page also says how many records match (total) and who has made changes (people).
 // Only for signed-in people with an allowed role.
 const ACTIONS = ['added', 'edited', 'removed'];
-router.get('/activity', requirePermission('view'), wrap(async (req, res) => {
+router.get('/activity', requirePermission('all-sections'), wrap(async (req, res) => {
   const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 200);
   const filter = {};
   if (req.query.job) {
@@ -1013,8 +1046,14 @@ async function contactRows(range, keep = () => true) {
   const [outcomeDocs, sourceRecords, jobDocs] = await Promise.all([
     ContactOutcome.find({ job: { $in: jobIds.map(String) } }).sort({ _id: 1 }).lean(),
     Activity.find({ 'job.id': { $in: jobIds }, at: { $lt: range.end }, 'changes.field': 'foundBy' }, { at: 1, 'job.id': 1, changes: 1 }).sort({ at: 1, _id: 1 }).lean(),
-    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { cities: 1 }).lean())),
+    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { cities: 1, manual: 1, foundEmails: 1, starredContact: 1 }).lean())),
   ]);
+  const starsOf = new Map(jobDocs.flat().map((job) => [String(job._id), job.starredContact]));
+  const assignedEmails = new Set(outcomeDocs.filter((o) => o.field === 'email' && o.student).map((o) => `${o.job}|${o.key}`));
+  const emailAssignmentsOf = new Map(jobDocs.flat().map((job) => {
+    const keys = [...new Set(contactView(job).email.split(/[,;\n]+/).map((v) => contactKey('email', v)).filter(Boolean))];
+    return [String(job._id), keys.map((key) => ({ key, assigned: assignedEmails.has(`${job._id}|${key}`) }))];
+  }));
   const citiesOf = new Map(jobDocs.flat().map((job) => [String(job._id), shownCities(job.cities)]));
   // Each number/email's follow-ups (the students it was given to, how each call went; the first given first):
   // the same for every row of it.
@@ -1046,6 +1085,8 @@ async function contactRows(range, keep = () => true) {
         outcomes,
         outcome: firstOutcome(outcomes),
         foundBy: foundByOf(row),
+        starredContact: starsOf.get(String(row.job.id)) ?? null,
+        ...(row.field === 'email' ? { emailAssignments: emailAssignmentsOf.get(String(row.job.id)) ?? [] } : {}),
       };
     }),
     truncated: rows.length > MAX_PERFORMANCE_ROWS,
@@ -1064,7 +1105,7 @@ async function cvSharedEvents(range) {
   if (!jobIds.length) return [];
   // Those jobs' whole record up to the range's end, oldest first: who added each number, then each call's remarks.
   const history = await Activity.find(
-    { 'job.id': { $in: jobIds }, at: { $lt: range.end }, 'changes.field': { $in: ['contactRemark', ...CONTACT_FIELDS] } },
+    { 'job.id': { $in: jobIds }, at: { $lt: range.end }, 'changes.field': { $in: ['contactRemark', 'foundBy', ...CONTACT_FIELDS] } },
     { at: 1, actor: 1, job: 1, changes: 1 },
   )
     .sort({ at: 1, _id: 1 })
@@ -1072,9 +1113,12 @@ async function cvSharedEvents(range) {
   const contactOf = (jobId, field, value) => `${jobId}|${field}|${contactKey(field, value)}`;
   const person = (actor) => ({ email: String(actor?.email ?? '').toLowerCase(), name: actor?.name ?? '' });
   const found = new Map(); // contact -> { at, finder }
+  const sources = new Map();
   const counted = new Set(); // the calls (contact + student) with a CV shared already
   const events = [];
   for (const entry of history) {
+    const source = entry.changes.find((c) => c.field === 'foundBy');
+    if (source) sources.set(String(entry.job.id), source.after?.[0] ?? '');
     for (const change of entry.changes) {
       if (CONTACT_FIELDS.includes(change.field)) {
         for (const value of change.added ?? []) {
@@ -1082,7 +1126,7 @@ async function cvSharedEvents(range) {
           if (found.has(id)) continue;
           // The same company's other job had it already (known): copied, not found by them.
           const copied = change.known?.includes(value);
-          found.set(id, { at: entry.at, finder: copied ? null : { ...person(entry.actor), role: entry.actor?.role ?? null } });
+          found.set(id, { at: entry.at, foundBy: sources.get(String(entry.job.id)) ?? '', finder: copied ? null : { ...person(entry.actor), role: entry.actor?.role ?? null } });
         }
       } else if (change.field === 'contactRemark' && change.contact && remarkOf(change.after?.[0])?.status === 'cv-shared') {
         const { field, value } = change.contact;
@@ -1104,6 +1148,7 @@ async function cvSharedEvents(range) {
           key: contactKey(field, value),
           finder: found.get(id)?.finder ?? null,
           addedAt: found.get(id)?.at ?? null,
+          foundBy: found.get(id)?.foundBy ?? '',
         });
       }
     }
@@ -1111,7 +1156,7 @@ async function cvSharedEvents(range) {
   return events.sort((a, b) => b.at - a.at);
 }
 
-router.get('/performance', requirePermission('view'), wrap(async (req, res) => {
+router.get('/performance', requirePermission('performance'), wrap(async (req, res) => {
   const range = activityRange(req.query);
   const keep = req.query.copies === '1' ? undefined : (row) => !row.copied;
   const [{ rows, truncated }, first, cvShared] = await Promise.all([contactRows(range, keep), Activity.findOne({}, { at: 1 }).sort({ at: 1 }).lean(), cvSharedEvents(range)]);
@@ -1124,7 +1169,7 @@ router.get('/performance', requirePermission('view'), wrap(async (req, res) => {
     truncated,
     cvShared, // the CVs shared in the period, for the points (cvSharedEvents)
     points: POINTS, // what each activity scores
-    students: await knownStudents(), // names to suggest when assigning
+    students: await knownStudents(req), // names to suggest when assigning
   });
 }));
 
@@ -1154,8 +1199,7 @@ const istDayOf = (at) => (at ? istDate(new Date(at)) : ''); // '': not known
 const FOUND_RANK = { team: 0, post: 1, copy: 2, earlier: 3 }; // which opening's "found" a number's row shows
 const latestIn = (row) => Math.max(+(row.added?.at ?? 0), row.given?.inPeriod ? +row.given.at : 0, +(row.feedback?.at ?? 0));
 
-router.get('/review', requirePermission('view'), wrap(async (req, res) => {
-  const range = activityRange(req.query);
+async function reviewData(range) {
   const fields = ['contactStudent', 'contactRemark', ...CONTACT_FIELDS];
   const person = (actor) => ({ email: String(actor?.email ?? '').toLowerCase(), name: actor?.name ?? '' });
   const contactOf = (jobId, field, value) => `${jobId}|${field}|${contactKey(field, value)}`;
@@ -1171,8 +1215,14 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
       .sort({ at: 1, _id: 1 })
       .lean(),
     ContactOutcome.find({ job: { $in: jobIds } }).lean(),
-    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { foundPhones: 1, foundEmails: 1, cities: 1 }).lean())),
+    Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { foundPhones: 1, foundEmails: 1, cities: 1, manual: 1, primaryPlatform: 1, starredContact: 1 }).lean())),
   ]);
+
+  const reviewStars = new Map(posts.flat().map((job) => [String(job._id), job.starredContact]));
+  const reviewSources = new Map(posts.flat().flatMap((job) => {
+    const contact = contactView(job);
+    return ['phone', 'email'].map((field) => [`${job._id}|${field}`, contact[`${field}Source`] === 'posting' ? job.primaryPlatform ?? '' : contact.foundBy]);
+  }));
 
   // Each number's story at each job as it happened: who added it (and when first), the students it is with, and
   // each student's call (when they were last given it, and the feedback recorded in the period).
@@ -1316,6 +1366,8 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
       value: lead.contact.value,
       key: contactKey(lead.contact.field, lead.contact.value),
       found: number.found,
+      starredContact: reviewStars.get(String(lead.job.id)) ?? null,
+      foundBy: reviewSources.get(`${lead.job.id}|${lead.contact.field}`) ?? '',
       added,
       given: given?.given ?? null,
       feedback: feedback?.feedback ?? null,
@@ -1324,14 +1376,28 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
   });
   // The latest first: when it was added, given out or called in the period.
   rows.sort((a, b) => latestIn(b) - latestIn(a));
-  res.json({
+  return {
     days: range.days,
     from: range.from,
     to: range.to,
     since: first?.at ?? null, // when the activity record began: nothing before it can be counted
     rows: rows.slice(0, MAX_REVIEW_ROWS),
     truncated: rows.length > MAX_REVIEW_ROWS,
-  });
+  };
+}
+
+router.get('/review', requirePermission('all-sections'), wrap(async (req, res) => {
+  res.json(await reviewData(activityRange(req.query)));
+}));
+
+// Only yesterday's outstanding retries are visible outside the Review section.
+router.get('/opening-retries', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
+  const data = await reviewData(activityRange({ days: '2' }));
+  const today = new Set(data.rows.filter((r) => istDayOf(r.feedback?.at) > data.from).map((r) => r.contact));
+  data.rows = data.rows.filter((r) => istDayOf(r.feedback?.at) === data.from &&
+    ['dnp', 'busy', 'switched-off'].includes(r.feedback.status) &&
+    r.now?.status === r.feedback.status && !today.has(r.contact));
+  res.json(data);
 }));
 
 // ---------- Interviews ----------
@@ -1342,7 +1408,7 @@ router.get('/review', requirePermission('view'), wrap(async (req, res) => {
 // keeps the good one's interviews and says why (error); with none to show, 503. Signed-in people only.
 // With the LMS database connected (LMS_MONGO_URI), the interviews come from its all_interviews instead (the LMS's
 // "Today's Interviews", src/lmsInterviews.js): always current (readAt: now), source 'lms'.
-router.get('/interviews', requirePermission('view'), wrap(async (req, res) => {
+router.get('/interviews', requirePermission('all-sections'), wrap(async (req, res) => {
   const range = activityRange(req.query);
   const period = { days: range.days, from: range.from, to: range.to };
   const byDayAndTime = (a, b) => b.date.localeCompare(a.date) || (a.minutes ?? 1e9) - (b.minutes ?? 1e9) || a.id.localeCompare(b.id, 'en', { numeric: true });
@@ -1380,7 +1446,7 @@ const MAX_CALLS = 2_000;
 const HOT_ROW_DAYS = 30; // Assign numbers' marked numbers: a calling company's numbers added this recently
 const ADMINS = ['ADMIN', 'SUPER_ADMIN'];
 
-router.get('/incoming-calls', requirePermission('view'), wrap(async (req, res) => {
+router.get('/incoming-calls', requirePermission('all-sections'), wrap(async (req, res) => {
   const range = activityRange(req.query);
   const [calls, inPortal, first, students] = await Promise.all([
     IncomingCall.find({ at: { $gte: range.start, $lt: range.end } }).sort({ at: -1, _id: -1 }).limit(MAX_CALLS + 1).lean(),
@@ -1402,7 +1468,7 @@ router.get('/incoming-calls', requirePermission('view'), wrap(async (req, res) =
 // The companies in our HR database that called a student in the last HOT_DAYS (the latest call first), and the
 // numbers and emails added to their jobs in the last HOT_ROW_DAYS (rows as GET /performance sends them): Assign
 // numbers lists the ones not given out yet first, marked. Signed-in people only.
-router.get('/incoming-calls/hot', requirePermission('view'), wrap(async (req, res) => {
+router.get('/incoming-calls/hot', requirePermission('all-sections'), wrap(async (req, res) => {
   const calls = await IncomingCall.find({ at: { $gte: new Date(Date.now() - HOT_DAYS * DAY_MS) } }).sort({ at: -1, _id: -1 }).limit(MAX_CALLS).lean();
   const companies = hotCompanies(calls, await portalKeys());
   if (!companies.length) return res.json({ days: HOT_DAYS, companies, rows: [] });
@@ -1415,7 +1481,7 @@ router.get('/incoming-calls/hot', requirePermission('view'), wrap(async (req, re
 // number, name and email are added to the opening's HR details (Found by "Incoming call"), recorded under the
 // person like any change, so the number can be given to other students on Assign numbers. A number already saved
 // on a job isn't added again: the call says which job has it. Answers 201 with the call. Needs record-outcomes.
-router.post('/incoming-calls', requirePermission('record-outcomes'), express.json({ limit: '8kb' }), wrap(async (req, res) => {
+router.post('/incoming-calls', requirePermission('all-sections'), express.json({ limit: '8kb' }), wrap(async (req, res) => {
   const input = parseCallInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
   const call = input.value;
@@ -1476,7 +1542,7 @@ router.post('/incoming-calls', requirePermission('record-outcomes'), express.jso
 }));
 
 // A logged call's outcome, set or changed later (an interview fixed after a "call back"). Needs record-outcomes.
-router.put('/incoming-calls/:id', requirePermission('record-outcomes'), express.json({ limit: '2kb' }), wrap(async (req, res) => {
+router.put('/incoming-calls/:id', requirePermission('all-sections'), express.json({ limit: '2kb' }), wrap(async (req, res) => {
   if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ error: 'Call not found. It may have been removed.' });
   const input = parseCallChange(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
@@ -1491,7 +1557,7 @@ router.put('/incoming-calls/:id', requirePermission('record-outcomes'), express.
 
 // Removes a call logged by mistake: by the person who logged it, or an admin. A number it added to an opening stays
 // there (it is an HR detail like any other: change it in the job's window). Needs record-outcomes.
-router.delete('/incoming-calls/:id', requirePermission('record-outcomes'), wrap(async (req, res) => {
+router.delete('/incoming-calls/:id', requirePermission('all-sections'), wrap(async (req, res) => {
   const gone = () => res.status(404).json({ error: 'Call not found. It may have been removed.' });
   if (!/^[a-f\d]{24}$/i.test(req.params.id)) return gone();
   const call = await IncomingCall.findById(req.params.id, { createdBy: 1 }).lean();
@@ -1588,7 +1654,7 @@ router.post('/added-jobs', requirePermission('add-jobs'), express.json({ limit: 
 // when they were added, the latest first (at most MAX_ADDED_JOBS), each with its set; how many there are in each set,
 // how many of those listed came with HR contact (withHr), and who added how many. Signed-in people only.
 const MAX_ADDED_JOBS = 500;
-router.get('/added-jobs', requirePermission('view'), wrap(async (req, res) => {
+router.get('/added-jobs', requirePermission('all-sections'), wrap(async (req, res) => {
   const range = activityRange(req.query);
   const match = { 'addedBy.at': { $exists: true, $gte: range.start, $lt: range.end } };
   const sets = [['filtered', Job], ['nonfiltered', NonFilteredJob]];
@@ -1635,7 +1701,7 @@ router.get('/added-jobs', requirePermission('view'), wrap(async (req, res) => {
 // Removes a job added by mistake, from whichever set holds it: by the person who added it, or an admin, and only
 // while it is on no other site (once the collector has found it too, it stays). Its HR contact goes with it; the
 // activity record keeps what was added, and records the removal. Needs add-jobs. Answers 204.
-router.delete('/added-jobs/:id', requirePermission('add-jobs'), wrap(async (req, res) => {
+router.delete('/added-jobs/:id', requirePermission('all-sections'), wrap(async (req, res) => {
   if (!/^[a-f\d]{24}$/i.test(req.params.id)) return res.status(404).json({ error: JOB_GONE });
   const fields = { title: 1, company: 1, course: 1, platforms: 1, links: 1, addedBy: 1 };
   let model = Job;
@@ -1678,9 +1744,40 @@ router.delete('/added-jobs/:id', requirePermission('add-jobs'), wrap(async (req,
   res.status(204).end();
 }));
 
-// Every student name used so far (jobs' "Assigned to" lists, the report's assignments and the incoming calls),
-// each once, A–Z.
-async function knownStudents() {
+// Opening editors need names without access to the Performance or Review reports.
+router.get('/student-suggestions', requirePermission('edit-hr-details'), wrap(async (req, res) => {
+  res.json(await knownStudents(req));
+}));
+
+// Cache only LMS student names for the picker and server-side verification.
+// Standalone installations suggest validated names from prior records, A–Z.
+const rosters = new WeakMap();
+async function rosterNames(store) {
+  const cached = rosters.get(store);
+  if (cached && cached.until > Date.now()) return cached.names;
+  const db = await store.db();
+  const users = await db.collection('users').find(
+    { role: 'student', isRealUser: { $ne: true }, clerkId: { $exists: true, $nin: [null, ''] } },
+    { projection: { fullName: 1, _id: 0 } },
+  ).toArray();
+  const names = new Map();
+  for (const user of users) {
+    const name = user.fullName?.trim().replace(/\s+/g, ' ');
+    if (name && validStudentName(name)) names.set(name.toLowerCase(), name);
+  }
+  rosters.set(store, { names, until: Date.now() + 60000 });
+  return names;
+}
+
+async function knownStudents(req) {
+  if (req?.app?.locals.lms?.db) {
+    try {
+      return [...(await rosterNames(req.app.locals.lms)).values()].sort((a, b) => a.localeCompare(b));
+    } catch {
+      // Keep existing assignments and history readable during an LMS outage.
+      return [];
+    }
+  }
   const lists = await Promise.all([
     Job.distinct('manual.assignedTo'),
     NonFilteredJob.distinct('manual.assignedTo'),
@@ -1688,7 +1785,7 @@ async function knownStudents() {
     IncomingCall.distinct('student'),
   ]);
   const names = new Map();
-  for (const name of lists.flat()) if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+  for (const name of lists.flat()) if (name && validStudentName(name) && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
   return [...names.values()].sort((a, b) => a.localeCompare(b)).slice(0, 2000);
 }
 
@@ -1698,7 +1795,7 @@ async function knownStudents() {
 // the job as the activity record last named it (model null: only its "Assigned to" list went with it). A job the
 // record never named isn't there.
 async function followUpJobs(ids) {
-  const fields = { manual: 1, title: 1, company: 1, course: 1 };
+  const fields = { manual: 1, foundPhones: 1, foundEmails: 1, title: 1, company: 1, course: 1 };
   const found = new Map();
   for (const [model, set] of [[Job, 'filtered'], [NonFilteredJob, 'nonfiltered']]) {
     const missing = ids.filter((id) => !found.has(id.toLowerCase()));
@@ -1716,17 +1813,72 @@ async function followUpJobs(ids) {
   return ids.map((id) => found.get(id.toLowerCase())).filter(Boolean);
 }
 
+// Use current contacts, including those in the original posting without an activity record.
+function openingValues(job, field) {
+  const values = new Map();
+  for (const raw of contactView(job)[field].split(/[,;\n]+/)) {
+    const key = contactKey(field, raw.trim());
+    if (key && !values.has(key)) values.set(key, raw.trim());
+  }
+  return values;
+}
+
+router.get('/assignment-history', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
+  const { job, field, key } = req.query;
+  if (!/^[a-f\d]{24}$/i.test(String(job)) || !CONTACT_FIELDS.includes(field) || typeof key !== 'string') {
+    return res.status(400).json({ error: 'Choose a contact.' });
+  }
+  const entries = await Activity.find({ 'job.id': String(job), 'endedAssignment.field': field, 'endedAssignment.key': key },
+    { at: 1, endedAssignment: 1 }).sort({ at: -1 }).lean();
+  res.json(entries.map((e) => ({ ...e.endedAssignment, endedAt: e.at })));
+}));
+
+router.get('/opening-contacts', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
+  const filter = jobFilter(req.query, await periodRange(req.query, 1));
+  const jobs = await jobsFor(req).find({ $and: [filter, HAS_HR_DETAILS] }, {
+    title: 1, company: 1, course: 1, leftOutBy: 1, primaryPlatform: 1, starredContact: 1,
+    foundPhones: 1, foundEmails: 1, 'manual.phone': 1, 'manual.email': 1, 'manual.foundBy': 1,
+  }).sort(JOB_SORT).lean();
+  const [docs, students] = await Promise.all([
+    ContactOutcome.find({ job: { $in: jobs.map((j) => j._id) } }).sort({ _id: 1 }).lean(),
+    knownStudents(req),
+  ]);
+  const byContact = new Map();
+  for (const doc of docs) {
+    const id = [doc.job, doc.field, doc.key].join('|');
+    if (!byContact.has(id)) byContact.set(id, []);
+    byContact.get(id).push(outcomeView(doc));
+  }
+  const rows = [];
+  for (const job of jobs) {
+    const contact = contactView(job);
+    const ref = { id: job._id, set: job.leftOutBy ? 'nonfiltered' : 'filtered', title: job.title, company: job.company, course: job.course };
+    for (const field of CONTACT_FIELDS) {
+      const foundBy = contact[field + 'Source'] === 'posting' ? job.primaryPlatform : contact.foundBy;
+      for (const [key, value] of openingValues(job, field)) {
+        rows.push({ job: ref, field, key, value, foundBy, starredContact: job.starredContact,
+          outcomes: byContact.get([job._id, field, key].join('|')) ?? [] });
+      }
+    }
+  }
+  res.json({ rows, students });
+}));
+
 // One number or email's follow-up with one student, from the performance report, the Assign page or the Review
 // board (see parseOutcomeInput): give it to a student, take it back, or record how their call went. A number can
 // go to several students, each with a remark of their own. Sent with the same number's other openings at the
 // company (jobs: those pages show them as one row), the change is made at each: a remark on a student's call at
-// the openings where they have it (at all of them, given to them first, when they have it at none), and nothing
+// the openings where they have it, and nothing
 // is saved if one of them can't take it. A student given any of a job's numbers/emails is on the job's "Assigned
 // to" list, and leaves it when none is theirs any more. A student who already has the number at another opening is
 // only given it again when that is asked for (again: true); else 409, code 'already-has', saying where. Recorded in
 // the activity record under the person's email, like any change, one record per job. Answers with the number's
 // follow-ups now and the job's list (with jobs: also each opening's, by id).
-router.put('/outcomes', requirePermission('record-outcomes'), express.json({ limit: '8kb' }), wrap(async (req, res) => {
+router.put('/outcomes', requirePermission('record-outcomes'), express.json({ limit: '8kb' }), wrap(saveContactOutcome));
+router.put('/opening-outcomes', requirePermission('jobs-dashboard'), express.json({ limit: '8kb' }),
+  wrap((req, res) => saveContactOutcome(req, res, true)));
+
+async function saveContactOutcome(req, res, currentOnly = false) {
   const input = parseOutcomeInput(req.body);
   if (input.error) return res.status(400).json({ error: input.error });
   const { field, value, key, remove } = input.value;
@@ -1734,14 +1886,28 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
   const openings = await followUpJobs(input.value.jobs);
   const lead = openings[0];
   if (lead?.id !== input.value.job.toLowerCase()) return res.status(404).json({ error: JOB_GONE });
+  if (currentOnly && (req.body.jobs !== undefined || !lead.model || !openingValues(lead.job, field).has(key))) {
+    return res.status(400).json({ error: 'Choose a current contact on this opening.' });
+  }
   const company = companyGroupOf(lead.ref);
   if (openings.some((o) => companyGroupOf(o.ref) !== company)) return res.status(400).json({ error: "jobs: the openings must be the same company's." });
 
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
   const allDocs = await ContactOutcome.find({ job: { $in: openings.map((o) => o.job._id) }, field, key }).sort({ _id: 1 }).lean();
   const docsOf = (o) => allDocs.filter((d) => String(d.job) === o.id);
-  // A remark on a student's call goes on the openings where they have the number (at none: all, given first).
+  // A remark on a student's call goes on the openings where they have the number.
   let targets = openings;
+  if (input.value.add && req.app?.locals.lms?.db) {
+    let roster;
+    try {
+      roster = await rosterNames(req.app.locals.lms);
+    } catch {
+      return res.status(503).json({ error: 'Cannot verify the student right now. Try again shortly.' });
+    }
+    const chosen = roster.get(input.value.student.toLowerCase());
+    if (!chosen) return res.status(400).json({ error: 'Choose a student from the LMS list. Add feedback separately after assigning.' });
+    input.value.student = chosen;
+  }
   if (remarking && input.value.student && openings.length > 1) {
     const theirs = openings.filter((o) => docsOf(o).some((d) => d.student && same(d.student, input.value.student)));
     if (theirs.length) targets = theirs;
@@ -1752,18 +1918,14 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
   for (const o of targets) {
     const docs = docsOf(o);
     const named = docs.filter((d) => d.student);
-    const loose = docs.find((d) => !d.student) ?? null; // a remark made before anyone was given it
-    // Whose follow-up: the student sent; a remark sent without one (as the report did before a number could go
-    // to several students) is the only student's, else the number's own.
-    const student = !input.value.studentSent && remarking && named.length === 1 ? named[0].student : input.value.student;
-    const mine = student ? (named.find((d) => same(d.student, student)) ?? null) : loose;
-    // The first student given it takes over a remark made before anyone was given it.
-    const takeOver = student && !remove && !mine && !named.length ? loose : null;
+    const student = input.value.student;
+    const mine = named.find((d) => same(d.student, student));
+    if (remarking && !mine) return res.status(400).json({ error: 'Assign this contact to the student before recording their review.' });
 
     const before = named.map((d) => d.student);
     const after = remove ? before.filter((s) => !same(s, student)) : student && !mine ? [...before, student] : before;
-    const kept = mine ?? takeOver;
-    const was = { status: kept?.status ?? '', note: kept?.note ?? '' };
+
+    const was = { status: mine?.status ?? '', note: mine?.note ?? '' };
     const next = remove ? { status: '', note: '' } : remarking ? { status: input.value.status, note: input.value.note } : was;
 
     // The job's "Assigned to" list: the student on it; one taken back leaves it unless another of the job's
@@ -1782,15 +1944,14 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
 
     // Recorded with the student's name as it is stored (as first given), whatever case it was sent in.
     const name = mine?.student ?? student;
-    // A remark sent is always a change (added to the ones before, even the same one again); taken back, the
-    // student's remarks go.
+    // Closing an active review leaves its snapshot in the archive.
     const changes = [...studentChange(field, value, before, after), ...(remarking || remove ? remarkChange(field, value, name, was, next) : [])];
     const added = nextStudents.filter((s) => !students.includes(s));
     const removed = students.filter((s) => !nextStudents.includes(s));
     if (added.length || removed.length) {
       changes.push({ field: 'assignedTo', change: !students.length ? 'added' : !nextStudents.length ? 'removed' : 'edited', before: students, after: nextStudents, added, removed });
     }
-    plans.push({ o, student, name, mine, loose, takeOver, kept, next, nextStudents, added, removed, changes, gives: Boolean(student && !remove && !mine) });
+    plans.push({ o, student, name, mine, next, nextStudents, added, removed, changes, gives: Boolean(student && !remove && !mine) });
   }
 
   // Given to a student who has it already at another opening (not one of these): only when asked for again.
@@ -1804,7 +1965,12 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
   const now = new Date();
   for (const plan of plans) {
     if (!plan.changes.length) continue;
-    await saveOutcome(req, plan, { field, value, key, remarking, remove, now });
+    try {
+      await saveOutcome(req, plan, { field, value, key, remarking, remove, now });
+    } catch (err) {
+      if (err.status === 409) return res.status(409).json({ error: err.message });
+      throw err;
+    }
     assignedTo.set(plan.o.id, plan.nextStudents);
   }
   const answerOf = async (o) => {
@@ -1819,12 +1985,12 @@ router.put('/outcomes', requirePermission('record-outcomes'), express.json({ lim
     jobs[o.id] = { outcomes, assignedTo: list };
   }
   res.json({ ...answer, jobs });
-}));
+}
 
 // One opening's planned follow-up change (PUT /outcomes), saved. As for HR details: the record first, so nothing
 // changes without one; removed again if the save fails.
 async function saveOutcome(req, plan, { field, value, key, remarking, remove, now }) {
-  const { o, student, name, mine, loose, takeOver, kept, next, added, removed, changes } = plan;
+  const { o, student, name, mine, next, added, removed, changes } = plan;
   const { job, model } = o;
   const entry = await Activity.create({
     at: now,
@@ -1833,37 +1999,34 @@ async function saveOutcome(req, plan, { field, value, key, remarking, remove, no
     action: overallAction(changes),
     job: o.ref,
     changes,
+    ...(remove && mine ? { endedAssignment: {
+      field, key, student: mine.student, assignedAt: mine.assignedAt, assignedBy: mine.assignedBy, history: remarkHistory(mine),
+    } } : {}),
   });
+  let committed = false;
   try {
-    // Only what was sent is written (the student, or the remark), so a student and a remark saved at the same
-    // moment don't undo each other. A remark is added to the call's remarks ($push: two saved at once both stay);
-    // a record from before remarks were kept first gets its one remark as the first of them, while its
-    // updatedAt/updatedBy still say when it was made and by whom (any save below changes them).
     const by = { email: req.person.email, name: req.person.name ?? '' };
-    const set = { value, updatedAt: now, updatedBy: by, ...(remarking ? { status: next.status, note: next.note } : {}) };
-    const remark = remarking && next.status ? { status: next.status, note: next.note, at: now, by } : null;
-    const clearing = remarking && !next.status;
-    const update = remark ? { $set: set, $push: { history: remark } } : clearing ? { $set: set, $unset: { history: 1 } } : { $set: set };
-    if (kept?.status && !kept.history?.length && !remove && !clearing) {
-      await ContactOutcome.updateOne({ _id: kept._id, history: { $exists: false } }, { $set: { history: remarkHistory(kept) } });
-    }
-    if (remove) {
-      if (mine) await ContactOutcome.deleteOne({ _id: mine._id });
-    } else if (takeOver) {
-      await ContactOutcome.updateOne({ _id: takeOver._id }, { ...update, $set: { ...update.$set, student } });
-    } else if (student) {
-      // The student's follow-up, made if they have none: the unique index (one per number and student, in any
-      // case) keeps the same student sent twice at once to one; the save that lost the race updates it.
+    const set = { value, updatedAt: now, updatedBy: by };
+    if (remove && mine) {
+      // Never remove a review added while the archive was being written.
+      const result = await ContactOutcome.deleteOne({ _id: mine._id, updatedAt: mine.updatedAt ?? null,
+        history: mine.history ? { $size: mine.history.length } : { $exists: false } });
+      if (!result.deletedCount) throw Object.assign(new Error('Assignment changed. Refresh and try again.'), { status: 409 });
+    } else if (remarking) {
+      if (mine.status && !mine.history?.length) {
+        await ContactOutcome.updateOne({ _id: mine._id, history: { $exists: false } }, { $set: { history: remarkHistory(mine) } });
+      }
+      // No upsert: a late review cannot re-create an assignment.
+      const result = await ContactOutcome.updateOne({ _id: mine._id }, {
+        $set: { ...set, ...next }, $push: { history: { ...next, at: now, by } },
+      });
+      if (!result.matchedCount) throw Object.assign(new Error('Assignment changed. Refresh and try again.'), { status: 409 });
+    } else if (!mine) {
       const filter = { job: job._id, field, key, student: name };
-      const save = (upsert) => ContactOutcome.updateOne(filter, update, { upsert, collation: STUDENT_COLLATION });
-      await save(true).catch((err) => (err.code === 11000 ? save(false) : Promise.reject(err)));
-    } else if (loose) {
-      // The number's own remark (no student has it): cleared, nothing is left of it.
-      if (next.status) await ContactOutcome.updateOne({ _id: loose._id }, update);
-      else await ContactOutcome.deleteOne({ _id: loose._id });
-    } else if (next.status) {
-      await ContactOutcome.create({ job: job._id, field, key, student: '', ...set, history: [remark] });
+      await ContactOutcome.updateOne(filter, { $setOnInsert: { ...set, assignedAt: now, assignedBy: by } },
+        { upsert: true, collation: STUDENT_COLLATION });
     }
+    committed = true;
     // The job's list: one name added or taken off at a time (not the whole list written back), then the job's
     // typed-in details removed if nothing at all is left in them.
     if (added.length) await model.updateOne({ _id: job._id }, { $addToSet: { 'manual.assignedTo': { $each: added } }, $set: { 'manual.updatedAt': now } });
@@ -1871,11 +2034,11 @@ async function saveOutcome(req, plan, { field, value, key, remarking, remove, no
       await model.updateOne({ _id: job._id }, { $pull: { 'manual.assignedTo': { $in: removed } }, $set: { 'manual.updatedAt': now } });
       const after = await model.findById(job._id, { manual: 1 }).lean();
       if (after?.manual && !manualRecord({ ...contactValue(after.manual), assignedTo: after.manual.assignedTo ?? [] }, now)) {
-        await model.updateOne({ _id: job._id }, { $unset: { manual: 1 } });
+        await model.updateOne({ _id: job._id, 'manual.updatedAt': now, 'manual.assignedTo.0': { $exists: false } }, { $unset: { manual: 1 } });
       }
     }
   } catch (err) {
-    await Activity.deleteOne({ _id: entry._id }).catch((e) => console.error(`Could not remove activity ${entry._id}: ${e.message}`));
+    if (!committed) await Activity.deleteOne({ _id: entry._id }).catch((e) => console.error(`Could not remove activity ${entry._id}: ${e.message}`));
     throw err;
   }
 }
@@ -1903,7 +2066,7 @@ const istDateTime = (date) => (date ? new Date(date.getTime() + IST_OFFSET_MS).t
 const experienceLabel = (job) =>
   job.experienceMin == null ? job.experienceText || '' : job.experienceMax != null ? `${job.experienceMin}-${job.experienceMax} yrs` : `${job.experienceMin}+ yrs`;
 
-router.get('/jobs.csv', wrap(async (req, res) => {
+router.get('/jobs.csv', requirePermission('jobs-dashboard'), wrap(async (req, res) => {
   const J = jobsFor(req);
   const range = await periodRange(req.query, 1);
   const { days } = range;
@@ -1935,7 +2098,7 @@ router.get('/jobs.csv', wrap(async (req, res) => {
       job.contact.email,
       job.contact.assignedTo.join('; '),
       job.contact.remarks,
-      job.addedBy ? job.addedBy.name || 'Team member' : '', // never their email: this file needs no sign-in
+      job.addedBy ? job.addedBy.name || 'Team member' : '', // omit their email from exports
       ...(withReason ? [LEFT_OUT_REASONS[job.leftOutBy] ?? ''] : []),
       ...platforms.map((p) => job.links?.[p] ?? ''),
     ]

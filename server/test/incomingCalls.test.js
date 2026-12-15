@@ -168,15 +168,15 @@ test('Assign numbers: the companies in our HR database that called, and their nu
   assert.equal(hot.rows[0].foundBy, 'Incoming call', "the Found by label, as the Performance report shows it");
 });
 
-test('the outcome can be set later; only the person who logged a call, or an admin, removes it', async () => {
-  const { id } = await (await post({ phone: '90000 22222', company: 'Zeta Fintech', course: 'data-science' }, 'PLACEMENT_STAFF:priya@ijf.in')).json();
+test('the outcome can be set later; only admins can access incoming calls', async () => {
+  const { id } = await (await post({ phone: '90000 22222', company: 'Zeta Fintech', course: 'data-science' }, 'ADMIN:priya@ijf.in')).json();
   const changed = await (await fetch(`${base}/incoming-calls/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outcome: 'cv-shared' }) })).json();
   assert.equal(changed.outcome, 'cv-shared');
   const bad = await fetch(`${base}/incoming-calls/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outcome: 'soon' }) });
   assert.equal(bad.status, 400);
   const other = await fetch(`${base}/incoming-calls/${id}`, { method: 'DELETE', headers: { Authorization: 'Bearer RESEARCH_TEAM:ravi@ijf.in' } });
   assert.equal(other.status, 403);
-  const own = await fetch(`${base}/incoming-calls/${id}`, { method: 'DELETE', headers: { Authorization: 'Bearer PLACEMENT_STAFF:priya@ijf.in' } });
+  const own = await fetch(`${base}/incoming-calls/${id}`, { method: 'DELETE', headers: { Authorization: 'Bearer ADMIN:priya@ijf.in' } });
   assert.equal(own.status, 200);
   assert.equal(await IncomingCall.countDocuments({ _id: id }), 0);
 });

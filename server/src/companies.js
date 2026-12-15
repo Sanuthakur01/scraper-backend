@@ -27,20 +27,27 @@ export function groupByCompany(jobs) {
 
 // The HR phones and emails known for a set of jobs: typed in first, then found in postings; each once.
 function contactsOf(jobs) {
+  const contactSources = {};
   const phones = new Map(); // phoneKey -> as written
   const emails = new Map(); // lowercase -> as written
   const split = (value) => String(value ?? '').split(/\s*,\s*/).filter(Boolean);
   for (const typed of [true, false]) {
     for (const job of jobs) {
       for (const phone of typed ? split(job.manual?.phone) : (job.foundPhones ?? [])) {
-        if (!phones.has(phoneKey(phone))) phones.set(phoneKey(phone), phone);
+        if (!phones.has(phoneKey(phone))) {
+          phones.set(phoneKey(phone), phone);
+          contactSources[phone] = typed ? job.manual?.foundBy ?? '' : job.primaryPlatform ?? '';
+        }
       }
       for (const email of typed ? split(job.manual?.email) : (job.foundEmails ?? [])) {
-        if (!emails.has(email.toLowerCase())) emails.set(email.toLowerCase(), email);
+        if (!emails.has(email.toLowerCase())) {
+          emails.set(email.toLowerCase(), email);
+          contactSources[email] = typed ? job.manual?.foundBy ?? '' : job.primaryPlatform ?? '';
+        }
       }
     }
   }
-  return { phones: [...phones.values()].slice(0, MAX_CONTACTS), emails: [...emails.values()].slice(0, MAX_CONTACTS) };
+  return { contactSources, phones: [...phones.values()].slice(0, MAX_CONTACTS), emails: [...emails.values()].slice(0, MAX_CONTACTS) };
 }
 
 // Companies with at least `minOpenings` openings among `jobs`, most openings first: what they hire

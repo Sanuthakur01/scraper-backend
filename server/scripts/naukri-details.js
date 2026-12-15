@@ -4,7 +4,7 @@
 //   --limit N          pages to read this run (default NAUKRI_DETAILS_LIMIT, 400)
 //   --days N           jobs first seen in the last N days (default NAUKRI_DETAILS_DAYS, 7)
 //   --course ID        only that course's jobs (data-analyst, data-science, data-engineering, production-support)
-//   --set WHICH        filtered (kept jobs only) | nonfiltered (non-filtered only) | all (default)
+//   --set WHICH        filtered (kept jobs only) | nonfiltered (non-filtered only) | all (default: filtered)
 //   --contacts N       stop once N contacts were found; pages are then read --batch at a time (default 20)
 //   --credit EMAIL     also save the contacts found as each job's HR details under that person (Found by: Naukri),
 //                      so the Performance report counts them (src/collector/creditFound.js)
@@ -56,7 +56,7 @@ if (setArg && !SET_CHOICES[setArg]) {
   console.error(`--set: "${setArg}" is not one of ${Object.keys(SET_CHOICES).join(', ')}.`);
   process.exit(1);
 }
-const sets = SET_CHOICES[setArg] ?? SET_CHOICES.all;
+const sets = SET_CHOICES[setArg] ?? SET_CHOICES.filtered;
 const credit = argValue('--credit');
 
 try {

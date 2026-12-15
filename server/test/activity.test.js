@@ -124,7 +124,9 @@ test("sign-in check with Clerk's real verifyToken: a valid token gets in, an exp
 test('the server knows the same six roles and permissions as the dashboard', () => {
   for (const role of ['SUPER_ADMIN', 'ADMIN', 'PLACEMENT_STAFF', 'RESEARCH_TEAM', 'STUDENT_MANAGEMENT', 'PRE_PLACEMENT_STAFF']) {
     assert.equal(roleFrom({ role }), role);
-    assert.ok(can(role, 'view') && can(role, 'edit-hr-details') && can(role, 'add-jobs'), role);
+    assert.ok(can(role, 'view'));
+    assert.equal(can(role, 'all-sections'), ['ADMIN', 'SUPER_ADMIN'].includes(role));
+    assert.equal(can(role, 'add-jobs'), !['STUDENT_MANAGEMENT', 'PRE_PLACEMENT_STAFF'].includes(role));
   }
   for (const role of ['PREEPLACEMENT_STAFF', 'PREPLACEMENT_STAFF', 'Pre-placement staff']) {
     assert.equal(roleFrom({ role }), 'PRE_PLACEMENT_STAFF', role);

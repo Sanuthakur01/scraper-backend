@@ -12,7 +12,7 @@ const ROLE_ALIASES = new Map([
   ['PREEPLACEMENT_STAFF', 'PRE_PLACEMENT_STAFF'],
 ]);
 
-// view             - read the dashboard's data (here: the activity record)
+// view allows Home. Other dashboard sections require their own permission.
 // edit-hr-details  - add or change a job's HR phone numbers, emails, students and notes
 // record-outcomes  - in the performance report: give an HR number or email to a student, and record how it went
 // view-ai-usage    - see how much each person uses IJF AI (questions, tokens)
@@ -20,12 +20,12 @@ const ROLE_ALIASES = new Map([
 // manage-interviews - the LMS's "Today's Interviews": add, change and take out the day's interviews (the roles the
 //                     LMS's placement page lets in; src/api/lmsInterviews.js)
 export const PERMISSIONS = {
-  SUPER_ADMIN: ['view', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
-  ADMIN: ['view', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
-  PLACEMENT_STAFF: ['view', 'edit-hr-details', 'record-outcomes', 'add-jobs', 'manage-interviews'],
-  RESEARCH_TEAM: ['view', 'edit-hr-details', 'record-outcomes', 'add-jobs'],
-  STUDENT_MANAGEMENT: ['view', 'edit-hr-details', 'record-outcomes', 'add-jobs'], // since 4 Nov 2026, as Placement staff
-  PRE_PLACEMENT_STAFF: ['view', 'edit-hr-details', 'record-outcomes', 'add-jobs', 'manage-interviews'], // since 10 Nov 2026, as Placement staff
+  SUPER_ADMIN: ['view', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
+  ADMIN: ['view', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
+  PLACEMENT_STAFF: ['view', 'jobs-dashboard', 'edit-hr-details', 'add-jobs', 'manage-interviews'],
+  RESEARCH_TEAM: ['view', 'jobs-dashboard', 'performance', 'edit-hr-details', 'record-outcomes', 'add-jobs'],
+  STUDENT_MANAGEMENT: ['view'],
+  PRE_PLACEMENT_STAFF: ['view', 'manage-interviews'],
 };
 
 // The role written in public metadata, as typed there.

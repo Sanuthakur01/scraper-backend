@@ -33,6 +33,7 @@ function allowOrigins(origins) {
     const origin = req.headers.origin;
     if (!origin || !origins.includes(origin)) return next();
     res.set('Access-Control-Allow-Origin', origin);
+    res.set('Access-Control-Expose-Headers', 'Content-Disposition');
     if (req.method !== 'OPTIONS') return next();
     res.set({
       'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE',

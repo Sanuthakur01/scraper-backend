@@ -195,6 +195,8 @@ test('who may: the LMS placement page roles; others are refused; no LMS database
 test("GET /api/interviews (the HR dashboard): from the LMS database, cancelled ones marked, ones taken out of the sheet left out", async () => {
   await call('POST', '/lms-interviews', { ...ENTRY, time: '' });
   await col.insertOne({ key: 'old', date: today, studentName: 'GONE', company: 'X', status: '', inSheet: false });
+  assert.equal((await call('GET', '/interviews?days=1')).status, 403);
+  role = 'ADMIN';
   const res = await call('GET', '/interviews?days=1');
   assert.equal(res.status, 200);
   assert.equal(res.body.source, 'lms');
