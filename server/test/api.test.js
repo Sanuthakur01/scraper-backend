@@ -2199,3 +2199,121 @@ test('LMS student suggestions and assignments use the same verified names', asyn
     app.close();
   }
 });
+
+
+test('review flags companies assigned anywhere in history, including other courses, sets, and removed assignments', async () => {
+  const now = new Date();
+  const old = new Date(Date.now() - 40 * 24 * HOUR);
+  const created = [];
+  const make = async (name, model = Job, extra = {}) => {
+    const n = created.length;
+    const job = await model.create({ fingerprint: `company-never-${n}`, title: `Analyst ${n}`, company: name,
+      course: 'data-analyst', firstSeenAt: now, lastSeenAt: now, primaryPlatform: 'Naukri',
+      sourceKeys: [`NEVER:${n}`], foundEmails: [`hr${n}@never.example`], ...extra });
+    created.push(job._id);
+    return job;
+  };
+  const entry = (job, at, changes) => Activity.create({ at, actor: TESTER, action: 'added',
+    job: { id: job._id, company: job.company, title: job.title, course: job.course, set: 'filtered' }, changes });
+  const add = (job) => entry(job, now, [{ field: 'email', change: 'added', before: [], after: job.foundEmails, added: job.foundEmails, removed: [] }]);
+  const assign = (job, at, student = 'Riya') => entry(job, at, [{ field: 'contactStudent', change: 'added',
+    before: [], after: [student], added: [student], removed: [], contact: { field: 'phone', value: '9876543210' } }]);
+  try {
+    const earlier = await make('NextWave Consulting Pvt Ltd', NonFilteredJob, { course: 'production-support' });
+    await assign(earlier, old);
+    await entry(earlier, new Date(+old + HOUR), [{ field: 'contactStudent', change: 'removed',
+      before: ['Riya'], after: [], added: [], removed: ['Riya'], contact: { field: 'phone', value: '9876543210' } }]);
+    await NonFilteredJob.deleteOne({ _id: earlier._id });
+    const nextwave = await make('NEXTWAVE CONSULTING');
+    const fresh = await make('Never Assigned Company');
+    const legacy = await make('Legacy Outcome Company');
+    const legacyOther = await make('Legacy Outcome Company Ltd', NonFilteredJob);
+    await ContactOutcome.create({ job: legacyOther._id, field: 'email', key: 'old@never.example', student: 'Riya' });
+    const manual = await make('Legacy Manual Company', Job, { manual: { assignedTo: ['Riya'] } });
+    const hiddenAssigned = await make('Confidential');
+    await assign(hiddenAssigned, old);
+    const hiddenFresh = await make('Confidential');
+    for (const job of [nextwave, fresh, legacy, manual, hiddenFresh]) await add(job);
+    const read = async () => {
+      const res = await fetch(`${base}/review?days=1`);
+      assert.equal(res.status, 200);
+      return (await res.json()).rows;
+    };
+    let rows = await read();
+    const find = (job) => rows.find(r => r.job.id === String(job._id));
+    assert.equal(find(nextwave).companyHasAssignments, true, 'old removed assignment at deleted nonfiltered job with another course excludes the whole company');
+    assert.equal(find(nextwave).companyKey, 'nextwave consulting', 'company spelling is normalized');
+    assert.equal(find(legacy).companyHasAssignments, true, 'current outcome without activity still excludes company');
+    assert.equal(find(manual).companyHasAssignments, true, 'legacy assigned students count');
+    assert.equal(find(fresh).companyHasAssignments, false);
+    assert.equal(find(hiddenFresh).companyHasAssignments, false, 'unrelated confidential employers are not combined');
+    assert.equal(find(hiddenFresh).companyKey, `job:${hiddenFresh._id}`);
+    await assign(fresh, new Date());
+    rows = await read();
+    assert.equal(find(fresh).companyHasAssignments, true, 'after one assignment, even the unused email is ineligible');
+    assert.ok(rows.some(r => r.job.id === String(fresh._id) && r.given?.inPeriod), 'given-out report retains the assignment');
+  } finally {
+    await Promise.all([Job.deleteMany({ _id: { $in: created } }), NonFilteredJob.deleteMany({ _id: { $in: created } }),
+      Activity.deleteMany({ 'job.id': { $in: created } }), ContactOutcome.deleteMany({ job: { $in: created } })]);
+  }
+});
+
+test('Production + SRE combines both groups once, and its count, search, export and SRE highlights agree', async () => {
+  const get = async (path) => (await fetch(`${base}/${path}`)).json();
+  const views = ['filtered', 'nonfiltered', 'all'];
+  const before = await Promise.all(views.map((view) => get(`summary?days=1&view=${view}`)));
+  const now = Date.now();
+  const make = (n, title, course = 'production-support', hours = 1) => ({
+    fingerprint: `combined-sre-${n}`, title, course, company: 'Combined SRE Fixture',
+    firstSeenAt: new Date(now - hours * HOUR), lastSeenAt: new Date(now),
+    primaryPlatform: 'Naukri', platforms: ['Naukri'], sourceKeys: [`combined-sre:${n}`],
+    foundEmails: [`hr${n}@example.com`],
+  });
+  await Job.create([
+    make(1, 'Production Support Engineer'),
+    make(2, 'Site Reliability Engineer'),
+    make(3, 'Cloud SRE', 'data-engineering'),
+    make(4, 'Data Analyst', 'data-analyst'),
+    make(5, 'Quality & Reliability Engineer', 'data-science'),
+    make(6, 'Site Reliability Engineer - old', 'production-support', 72),
+  ]);
+  await NonFilteredJob.create([make(7, 'Application Support'), make(8, 'Systems Reliability Engineer', 'data-engineering')]);
+  try {
+    for (const [index, view] of views.entries()) {
+      const expected = [3, 2, 5][index];
+      const summary = await get(`summary?days=1&view=${view}`);
+      const params = `days=1&view=${view}&course=production-sre&company=Combined%20SRE%20Fixture`;
+      const list = await get(`jobs?${params}`);
+      assert.equal(list.total, expected);
+      assert.equal(new Set(list.items.map((job) => job._id)).size, expected, 'shared PS/SRE openings appear once');
+      assert.equal(summary.productionSre.current - before[index].productionSre.current, expected);
+      assert.ok(list.items.every((job) => !/Quality|Data Analyst|old/.test(job.title)));
+      for (const job of list.items) assert.equal(job.isSre, /Reliability|SRE/.test(job.title));
+      const csv = await (await fetch(`${base}/jobs.csv?${params}`)).text();
+      for (const job of list.items) assert.ok(csv.includes(job.title));
+      assert.ok(!csv.includes('Quality & Reliability Engineer'));
+      const contacts = await get(`opening-contacts?${params}`);
+      assert.equal(new Set(contacts.rows.map((row) => row.job.id)).size, expected);
+      const sreParams = params.replace('course=production-sre', 'course=sre');
+      const onlySre = await get(`jobs?${sreParams}`);
+      assert.equal(onlySre.total, [2, 1, 3][index], 'SRE-only works in every data view');
+      assert.ok(onlySre.items.every((job) => job.isSre));
+      const sreCsv = await (await fetch(`${base}/jobs.csv?${sreParams}`)).text();
+      assert.ok(!sreCsv.includes('Production Support Engineer') && !sreCsv.includes('Application Support'));
+      const sreContacts = await get(`opening-contacts?${sreParams}`);
+      assert.equal(new Set(sreContacts.rows.map((row) => row.job.id)).size, onlySre.total);
+      const searchedSre = await get(`jobs?${sreParams}&q=Cloud`);
+      assert.equal(searchedSre.total, view === 'nonfiltered' ? 0 : 1);
+    }
+    const searched = await get('jobs?days=1&course=production-sre&q=Cloud');
+    assert.ok(searched.items.some((job) => job.title === 'Cloud SRE'));
+    assert.ok(searched.items.every((job) => /Cloud/i.test(job.title) || /Cloud/i.test(job.company)), 'search intersects the combined group');
+    const pages = await get('jobs?days=1&course=production-sre&company=Combined%20SRE%20Fixture&limit=1&page=2');
+    assert.deepEqual([pages.total, pages.pages, pages.items.length], [3, 3, 1]);
+    const quality = await get('jobs?days=1&company=Combined%20SRE%20Fixture&q=Quality');
+    assert.equal(quality.items[0].isSre, false);
+  } finally {
+    await Job.deleteMany({ fingerprint: /^combined-sre-/ });
+    await NonFilteredJob.deleteMany({ fingerprint: /^combined-sre-/ });
+  }
+});

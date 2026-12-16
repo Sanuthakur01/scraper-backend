@@ -6,6 +6,7 @@
 
 import { Job, NonFilteredJob } from '../models.js';
 import { companyKey, formatIndianPhone, phoneKey } from '../normalize.js';
+import { isSreTitle } from '../config/roleBoxes.js';
 
 export const PHONE_EXISTS = 'This number already exists.';
 
@@ -74,6 +75,7 @@ export function contactView({ foundPhones, foundEmails, manual }) {
 // A stored job as the API sends it: the typed-in and found contact fields replaced by `contact`.
 export const jobRow = ({ foundPhones, foundEmails, manual, ...job }) => ({
   ...job,
+  isSre: isSreTitle(job.title),
   contact: contactView({ foundPhones, foundEmails, manual }),
 });
 

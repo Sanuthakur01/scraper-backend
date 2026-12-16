@@ -99,6 +99,20 @@ export const Job = mongoose.model('Job', jobSchema);
 // Filtered / Non-filtered switch picks the collection. A platform listing is never in both.
 export const NonFilteredJob = mongoose.model('NonFilteredJob', jobSchema.clone(), 'nonfilteredjobs');
 
+// Temporary editing presence, shared by every API instance. It never changes contact credit or activity.
+// Reads check expiresAt themselves: MongoDB's TTL cleanup can run later.
+const openingPresenceSchema = new mongoose.Schema({
+  job: { type: mongoose.Schema.Types.ObjectId, required: true },
+  session: { type: String, required: true },
+  userId: { type: String, required: true },
+  name: String,
+  email: String,
+  expiresAt: { type: Date, required: true },
+});
+openingPresenceSchema.index({ job: 1, userId: 1, session: 1 }, { unique: true });
+openingPresenceSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+export const OpeningPresence = mongoose.model('OpeningPresence', openingPresenceSchema);
+
 // One document per collector run, so the dashboard can show "last refreshed" and failures can be traced.
 const searchSchema = new mongoose.Schema(
   {

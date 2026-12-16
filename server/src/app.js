@@ -9,6 +9,7 @@ import { createOpenAi } from './ai/openai.js';
 import aiRoutes from './ai/routes.js';
 import { createInterviewSource } from './interviews.js';
 import lmsInterviewRoutes from './api/lmsInterviews.js';
+import openingPresenceRoutes from './api/openingPresence.js';
 
 // Optional login: any username, the password from DASHBOARD_PASSWORD.
 function basicAuth(password) {
@@ -71,6 +72,7 @@ export function createApp({
 
   app.use('/api', aiRoutes);
   app.use('/api', lmsInterviewRoutes);
+  app.use('/api', openingPresenceRoutes);
   app.use('/api', apiRoutes);
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 

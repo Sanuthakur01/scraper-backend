@@ -23,3 +23,9 @@ export const ROLE_BOXES = [
 
 // The Mongo query for a role's job titles.
 export const roleTitleQuery = (role) => (role.not ? { $and: [{ title: role.title }, { title: { $not: role.not } }] } : { title: role.title });
+
+const sre = ROLE_BOXES.find((role) => role.id === 'sre');
+export const isSreTitle = (title) => sre.title.test(title ?? '') && !sre.not.test(title ?? '');
+export const SRE_QUERY = roleTitleQuery(sre);
+// A union, so an SRE opening already in Production Support is counted only once.
+export const PRODUCTION_SRE_QUERY = { $or: [{ course: 'production-support' }, SRE_QUERY] };

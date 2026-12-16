@@ -20,7 +20,7 @@ import { addedJobDoc, checkAddedJob, findDuplicate, findEarlierInOtherSet, parse
 const CONTACT_DETAILS = ['hrName', 'hrProfile', 'phone', 'email'];
 import { searchEverything } from './search.js';
 import { AllJobs } from './allJobs.js';
-import { ROLE_BOXES, roleTitleQuery } from '../config/roleBoxes.js';
+import { PRODUCTION_SRE_QUERY, ROLE_BOXES, roleTitleQuery, SRE_QUERY } from '../config/roleBoxes.js';
 import { missingSettings } from '../interviews.js';
 import { dashboardItem, dayOrder, IN_USE } from '../lmsInterviews.js';
 import { callView, HOT_DAYS, hotCompanies, parseCallChange, parseCallInput, portalKeys } from '../incomingCalls.js';
@@ -218,7 +218,9 @@ function jobFilter(query, { start, end }) {
   // day: one IST day (a day clicked on the trend chart) instead of the period.
   const day = dayParam(query.day);
   const filter = { firstSeenAt: day ? { $gte: day, $lt: new Date(day.getTime() + DAY_MS) } : { $gte: start, $lt: end } };
-  if (query.course) filter.course = String(query.course);
+  if (query.course === 'production-sre') filter.$and = [PRODUCTION_SRE_QUERY];
+  else if (query.course === 'sre') filter.$and = [SRE_QUERY];
+  else if (query.course) filter.course = String(query.course);
   if (query.platform) filter.platforms = String(query.platform); // listed on that site
   if (query.primary) filter.primaryPlatform = String(query.primary); // counted there: posted there first
   if (query.company) filter.company = String(query.company);
@@ -317,13 +319,17 @@ router.get('/summary', requirePermission('view'), wrap(async (req, res) => {
       { $match: { firstSeenAt: { $gte: from, $lt: to }, ...also } },
       { $group: { _id: '$course', count: { $sum: 1 } } },
     ]).then(countBy);
-  const [current, previous, comparable, withHrDetails] = await Promise.all([
+  const [current, previous, comparable, withHrDetails, productionSreCurrent, productionSrePrevious] = await Promise.all([
     byCourse(start, end),
     byCourse(prevStart, start),
     collectedEveryDay(prevStart, end),
     byCourse(start, end, HAS_HR_DETAILS),
+    J.countDocuments({ firstSeenAt: { $gte: start, $lt: end }, ...PRODUCTION_SRE_QUERY }),
+    J.countDocuments({ firstSeenAt: { $gte: prevStart, $lt: start }, ...PRODUCTION_SRE_QUERY }),
   ]);
-  res.json({ days, anchor, from, to, current, previous: comparable ? previous : {}, comparable, withHrDetails });
+  res.json({ days, anchor, from, to, current, previous: comparable ? previous : {}, comparable, withHrDetails,
+    productionSre: { current: productionSreCurrent, previous: comparable ? productionSrePrevious : 0 },
+  });
 }));
 
 // New jobs per platform and course. Each job counts once, under its primary platform.
@@ -1199,6 +1205,25 @@ const istDayOf = (at) => (at ? istDate(new Date(at)) : ''); // '': not known
 const FOUND_RANK = { team: 0, post: 1, copy: 2, earlier: 3 }; // which opening's "found" a number's row shows
 const latestIn = (row) => Math.max(+(row.added?.at ?? 0), row.given?.inPeriod ? +row.given.at : 0, +(row.feedback?.at ?? 0));
 
+// Eligibility for "Not given out yet" is company-wide and all-time, independent of
+// the report period. Retaken contacts still count as previously distributed.
+async function assignedReviewCompanies() {
+  const [history, assignedIds] = await Promise.all([
+    Activity.aggregate([
+      { $match: { changes: { $elemMatch: {
+        field: { $in: ['contactStudent', 'assignedTo'] }, 'added.0': { $exists: true },
+      } } } },
+      { $group: { _id: { id: '$job.id', company: '$job.company' } } },
+    ]),
+    ContactOutcome.distinct('job', { student: { $type: 'string', $ne: '' }, field: { $in: ['phone', 'email'] } }),
+  ]);
+  // Include legacy/current assignments that predate the activity record.
+  const posts = await Promise.all([Job, NonFilteredJob].map((model) => model.find({
+    $or: [{ _id: { $in: assignedIds } }, { 'manual.assignedTo.0': { $exists: true } }],
+  }, { company: 1 }).lean()));
+  return new Set([...history.map((entry) => companyGroupOf(entry._id)), ...posts.flat().map(companyGroupOf)]);
+}
+
 async function reviewData(range) {
   const fields = ['contactStudent', 'contactRemark', ...CONTACT_FIELDS];
   const person = (actor) => ({ email: String(actor?.email ?? '').toLowerCase(), name: actor?.name ?? '' });
@@ -1210,12 +1235,13 @@ async function reviewData(range) {
     Activity.distinct('job.id', { at: { $gte: range.start, $lt: range.end }, 'changes.field': { $in: fields } }),
     Activity.findOne({}, { at: 1 }).sort({ at: 1 }).lean(),
   ]);
-  const [history, outcomes, posts] = await Promise.all([
+  const [history, outcomes, posts, assignedCompanies] = await Promise.all([
     Activity.find({ 'job.id': { $in: jobIds }, at: { $lt: range.end }, 'changes.field': { $in: fields } }, { at: 1, actor: 1, job: 1, changes: 1 })
       .sort({ at: 1, _id: 1 })
       .lean(),
     ContactOutcome.find({ job: { $in: jobIds } }).lean(),
     Promise.all([Job, NonFilteredJob].map((model) => model.find({ _id: { $in: jobIds } }, { foundPhones: 1, foundEmails: 1, cities: 1, manual: 1, primaryPlatform: 1, starredContact: 1 }).lean())),
+    assignedReviewCompanies(),
   ]);
 
   const reviewStars = new Map(posts.flat().map((job) => [String(job._id), job.starredContact]));
@@ -1361,6 +1387,8 @@ async function reviewData(range) {
       student: lead.student,
       withStudents: number.students.size,
       job: lead.job,
+      companyKey: companyGroupOf(lead.job),
+      companyHasAssignments: assignedCompanies.has(companyGroupOf(lead.job)),
       openings: [lead, ...others].map((c) => ({ ...c.job, cities: citiesOf.get(String(c.job.id)) ?? [] })),
       field: lead.contact.field,
       value: lead.contact.value,
