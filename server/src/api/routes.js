@@ -1165,8 +1165,15 @@ async function cvSharedEvents(range) {
 router.get('/performance', requirePermission('performance'), wrap(async (req, res) => {
   const range = activityRange(req.query);
   const keep = req.query.copies === '1' ? undefined : (row) => !row.copied;
-  const [{ rows, truncated }, first, cvShared] = await Promise.all([contactRows(range, keep), Activity.findOne({}, { at: 1 }).sort({ at: 1 }).lean(), cvSharedEvents(range)]);
+  const [{ rows, truncated }, first, cvShared, openingCounts] = await Promise.all([
+    contactRows(range, keep), Activity.findOne({}, { at: 1 }).sort({ at: 1 }).lean(), cvSharedEvents(range),
+    jobsFor(req).aggregate([
+      { $match: { firstSeenAt: { $gte: range.start, $lt: range.end } } },
+      { $group: { _id: '$course', count: { $sum: 1 } } },
+    ]),
+  ]);
   res.json({
+    openingsByCourse: Object.fromEntries(COURSES.map((c) => [c.id, openingCounts.find((r) => r._id === c.id)?.count ?? 0])),
     days: range.days,
     from: range.from,
     to: range.to,

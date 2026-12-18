@@ -2317,3 +2317,30 @@ test('Production + SRE combines both groups once, and its count, search, export 
     await NonFilteredJob.deleteMany({ fingerprint: /^combined-sre-/ });
   }
 });
+
+
+test('performance opening totals use selected IST dates and data view, including courses without contacts', async () => {
+  const make = (id, course, at) => ({ fingerprint: `perf-denominator-${id}`, title: 'Support', course, firstSeenAt: new Date(at), lastSeenAt: new Date(at), primaryPlatform: 'Naukri' });
+  await Job.create([
+    make('start', 'production-support', '2020-01-01T18:30:00Z'),
+    make('end', 'production-support', '2020-01-02T18:29:59Z'),
+    make('before', 'production-support', '2020-01-01T18:29:59Z'),
+    make('after', 'production-support', '2020-01-02T18:30:00Z'),
+    make('da', 'data-analyst', '2020-01-02T01:00:00Z'),
+  ]);
+  await NonFilteredJob.create(make('other', 'production-support', '2020-01-02T01:00:00Z'));
+  try {
+    for (const [view, ps, da] of [['filtered', 2, 1], ['nonfiltered', 1, 0], ['all', 3, 1]]) {
+      const res = await fetch(`${base}/performance?from=2020-01-02&to=2020-01-02&view=${view}`);
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.openingsByCourse['production-support'], ps);
+      assert.equal(data.openingsByCourse['data-analyst'], da);
+      assert.equal(data.openingsByCourse['data-science'], 0);
+      assert.equal(data.openingsByCourse['data-engineering'], 0);
+    }
+  } finally {
+    await Job.deleteMany({ fingerprint: /^perf-denominator-/ });
+    await NonFilteredJob.deleteMany({ fingerprint: /^perf-denominator-/ });
+  }
+});
