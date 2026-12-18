@@ -19,7 +19,8 @@
     "@clerk/backend": "3.23.1",
     "apify-client": "^2.25.0",
     "express": "^5.3.0",
-    "mongoose": "^9.11.2"
+    "mongoose": "^9.11.2",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "mongodb-memory-server-core": "^11.3.0"

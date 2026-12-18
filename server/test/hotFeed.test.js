@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { MongoMemoryServer } from 'mongodb-memory-server-core';
+import { connectDb, disconnectDb } from '../src/db.js';
+import { createApp } from '../src/app.js';
+import { config } from '../src/config.js';
+import { HotPost, fromLinkedIn, importFeed } from '../src/hotFeed.js';
+import { requestPhone, Lookup } from '../src/hotApollo.js';
+
+let mongo, server, base;
+const item = (time, text) => ({
+  postedAt:new Date(time).toISOString(), postUrn:'urn:li:activity:'+String(BigInt(time)<<22n),
+  authorName:'Recruiter', authorLinkedinUrl:'https://www.linkedin.com/in/test', text,
+});
+const first = item(1700000000000, 'Hiring: Production Support Engineer\njobs@staff.test');
+const second = item(1700000600000, 'Hiring: Application Support Engineer\nCompany: Example Labs\nLocation: Chennai\nPhone: +91 76543 21890\nteam@staff.test');
+before(async()=>{
+  mongo=await MongoMemoryServer.create();
+  await connectDb(mongo.getUri());
+  config.dashboardPassword='';
+  config.apolloOrigin='https://test.invalid';
+  const app=createApp({ai:null,identify:async req=>({role:req.headers.authorization,name:'Staff',email:'staff@test.test',userId:'u'})});
+  server=app.listen(0);
+  base='http://localhost:'+server.address().port+'/api/hot-feed';
+  await importFeed([first,second,first]);
+});
+after(async()=>{
+  server.close();
+  await disconnectDb();
+  await mongo.stop();
+});
+const get = async(role='PLACEMENT_STAFF')=>fetch(base,{headers:{authorization:role}});
+const load = async()=> (await (await get()).json()).posts;
+const put = (p,body)=>fetch(base+'/'+p.id,{method:'PUT',headers:{authorization:'RESEARCH_TEAM','Content-Type':'application/json'},
+  body:JSON.stringify({version:p.version,...body})});
+
+test('LinkedIn activity time, distinct posts, member permissions and direct contacts',async()=>{
+  assert.throws(()=>fromLinkedIn({...first,postedAt:second.postedAt}));
+  assert.deepEqual(fromLinkedIn(item(1700000000000,'PID %CPU  2345  4312  java\n2026-12-18')).phones,[]);
+  for(const role of ['STUDENT_MANAGEMENT','PRE_PLACEMENT_STAFF']) assert.equal((await get(role)).status,403);
+  for(const role of ['RESEARCH_TEAM','ADMIN','SUPER_ADMIN','PLACEMENT_STAFF']) assert.equal((await get(role)).status,200);
+  const posts=await load();
+  assert.equal(posts.length,2);
+  assert.equal(posts[0].postedAt,second.postedAt);
+  assert.equal(posts[0].hottest,true);
+  assert.equal(posts[1].hottest,false);
+  assert.equal(posts[0].position,'Application Support Engineer');
+  assert.deepEqual(posts[0].courses,['production-support']);
+  assert.equal(posts[0].leftOutBy,null);
+  assert.equal(posts[0].company,'Example Labs');
+  assert.equal(posts[0].hrName,'Recruiter');
+  assert.equal(posts[0].experienceBand,'unknown');
+  assert.equal(posts[1].leftOutBy,'india-unconfirmed');
+});
+
+test('a confirmed position changes the course on the live update and on reload',async()=>{
+  const [post]=await load();
+  const updated=await (await put(post,{action:'title',title:'Data Analyst · Data Scientist'})).json();
+  assert.deepEqual(updated.courses,['data-analyst','data-science']);
+  assert.deepEqual((await load())[0].courses,updated.courses);
+  assert.equal((await put(updated,{action:'title',title:post.position})).status,200);
+});
+
+test('concurrent assignments cannot overwrite each other, re-import retains reviews and removal archives them',async()=>{
+  const [post]=await load();
+  const action={action:'outcome',field:'phone',value:'+91 76543 21890',student:'Student One'};
+  assert.equal((await put(post,{...action,add:true,value:'88888 22222'})).status,400);
+  assert.equal((await put(post,{...action,status:'busy'})).status,400);
+  const pair=await Promise.all([put(post,{...action,add:true}),put(post,{...action,add:true})]);
+  assert.deepEqual(pair.map(r=>r.status).sort(),[200,409]);
+  const saved=await pair.find(r=>r.ok).json();
+  const reviewed=await (await put(saved,{...action,status:'busy'})).json();
+  await importFeed([second]);
+  assert.equal((await load())[0].contacts[0].outcomes[0].history[0].status,'busy');
+  const removed=await (await put(reviewed,{...action,remove:true})).json();
+  assert.equal(removed.contacts[0].outcomes.length,0);
+  assert.equal(removed.archived[0].history[0].status,'busy');
+  assert.equal(await HotPost.countDocuments(),2);
+});
+
+test('Apollo phone is linked to its source email, never marked Hottest or substituted for a post phone',async()=>{
+  let callback, requests=0;
+  const fake=async(url,options)=>{
+    requests++;
+    const body=JSON.parse(options.body);
+    callback=new URL(body.webhook_url).pathname;
+    return Response.json({person:{phone:'+18005551234'}});
+  };
+  await requestPhone('jobs@staff.test',fake);
+  await requestPhone('jobs@staff.test',fake);
+  assert.equal(requests,1);
+  assert.equal((await load())[1].contacts.length,1);
+  const submit=(url,email)=>fetch(new URL(url,base),{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({people:[{email,phone_numbers:[{sanitized_number:'+12025550142',type_cd:'mobile',status_cd:'valid_number'},
+      {sanitized_number:'+12025550143',type_cd:'corporate',status_cd:'valid_number'}]}]})});
+  assert.equal((await submit(callback+'bad','jobs@staff.test')).status,404);
+  assert.equal((await submit(callback,'others@staff.test')).status,404);
+  assert.equal((await submit(callback,'jobs@staff.test')).status,200);
+  assert.equal((await submit(callback,'jobs@staff.test')).status,404);
+  const post=(await load())[1];
+  assert.equal(post.hottest,false);
+  assert.equal(post.contacts[0].source,'Apollo');
+  assert.equal(post.contacts[0].email,'jobs@staff.test');
+  assert.equal(post.contacts[0].value,'+12025550142');
+  assert.equal(post.contacts.length,2);
+  assert.equal(await Lookup.countDocuments(),1);
+});

@@ -36,6 +36,8 @@ export const config = {
 
   mongoUri: process.env.MONGODB_URI,
   apifyToken: process.env.APIFY_TOKEN,
+  apolloKey: process.env.APOLLO_API_KEY?.trim(),
+  apolloOrigin: process.env.APOLLO_PUBLIC_ORIGIN?.trim().replace(/\/+$/, ''),
 
   // Results per search: LinkedIn (APIFY_LIMIT_PER_SEARCH), and the other Apify platforms by name.
   limitPerSearch: int(process.env.APIFY_LIMIT_PER_SEARCH, 100),

@@ -1787,7 +1787,7 @@ router.get('/student-suggestions', requirePermission('edit-hr-details'), wrap(as
 // Cache only LMS student names for the picker and server-side verification.
 // Standalone installations suggest validated names from prior records, A–Z.
 const rosters = new WeakMap();
-async function rosterNames(store) {
+export async function rosterNames(store) {
   const cached = rosters.get(store);
   if (cached && cached.until > Date.now()) return cached.names;
   const db = await store.db();

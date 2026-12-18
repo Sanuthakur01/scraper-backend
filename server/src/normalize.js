@@ -85,8 +85,9 @@ export const HIDDEN_CITIES = ['Remote'];
 export const shownCities = (cities) => (cities ?? []).filter((city) => !HIDDEN_CITIES.includes(city));
 
 // Returns every known city named in the text, in the order they appear.
-// Unknown places keep their first comma-separated part, e.g. "Hosur, Tamil Nadu" -> "Hosur".
-export function parseLocation(locationText) {
+// For free-form posts, only return known cities. The fallback in parseLocation
+// expects a dedicated location field and would turn whole sentences into cities.
+export function knownCities(locationText) {
   const text = matchText(locationText);
   const found = [];
   for (const { city, alias } of CITY_ALIASES) {
@@ -94,7 +95,13 @@ export function parseLocation(locationText) {
     if (at !== -1) found.push({ city, at });
   }
   found.sort((a, b) => a.at - b.at);
-  const cities = [...new Set(found.map((f) => f.city))];
+  return [...new Set(found.map((f) => f.city))];
+}
+
+// Unknown places keep their first comma-separated part, e.g. "Hosur, Tamil Nadu" -> "Hosur".
+export function parseLocation(locationText) {
+  const text = matchText(locationText);
+  const cities = knownCities(locationText);
   const isRemote = REMOTE_WORDS.some((word) => hasPhrase(text, word));
 
   if (!cities.length) {
@@ -107,12 +114,12 @@ export function parseLocation(locationText) {
 }
 
 // True when the location looks Indian. An empty location counts as India because every search is India-only.
-export function isIndiaLocation(locationText) {
+export function isIndiaLocation(locationText, { indiaOnlySearch = true } = {}) {
   const text = matchText(locationText);
-  if (!text.trim()) return true;
+  if (!text.trim()) return indiaOnlySearch;
   return (
     hasPhrase(text, 'india') ||
-    REMOTE_WORDS.some((word) => hasPhrase(text, word)) ||
+    (indiaOnlySearch && REMOTE_WORDS.some((word) => hasPhrase(text, word))) ||
     CITY_ALIASES.some(({ alias }) => hasPhrase(text, alias)) ||
     INDIA_STATES.some((state) => hasPhrase(text, state))
   );
@@ -446,6 +453,10 @@ export function phoneKey(phone) {
 
 // { phones: ['+91 98765 43210'], emails: ['hr@acme.in'] } from a posting's text (at most 3 of each).
 export function extractContacts(...texts) {
+  return contactsInText(texts, MAX_CONTACTS);
+}
+
+export function contactsInText(texts, limit = Infinity) {
   const text = texts
     .filter(Boolean)
     .join('\n')
@@ -457,7 +468,7 @@ export function extractContacts(...texts) {
   for (const [match] of text.matchAll(EMAIL)) {
     const email = trimEmail(match.toLowerCase());
     if (OTHER_MAILBOXES.test(email.split('@')[0]) || NOT_EMAIL.test(email) || emails.includes(email)) continue;
-    if (emails.push(email) >= MAX_CONTACTS) break;
+    if (emails.push(email) >= limit) break;
   }
 
   const phones = [];
@@ -466,7 +477,7 @@ export function extractContacts(...texts) {
     if (ID_BEFORE.test(withoutLinks.slice(Math.max(0, match.index - 25), match.index))) continue;
     const phone = indianPhone(match[0]);
     if (!phone || phones.includes(phone)) continue;
-    if (phones.push(phone) >= MAX_CONTACTS) break;
+    if (phones.push(phone) >= limit) break;
   }
   return { phones, emails };
 }

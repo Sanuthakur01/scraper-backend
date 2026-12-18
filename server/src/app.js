@@ -10,6 +10,8 @@ import aiRoutes from './ai/routes.js';
 import { createInterviewSource } from './interviews.js';
 import lmsInterviewRoutes from './api/lmsInterviews.js';
 import openingPresenceRoutes from './api/openingPresence.js';
+import hotFeed from './api/hotFeed.js';
+import { apolloHook } from './hotApollo.js';
 
 // Optional login: any username, the password from DASHBOARD_PASSWORD.
 function basicAuth(password) {
@@ -67,12 +69,14 @@ export function createApp({
 
   // Before the login check so the host's health checks work.
   app.get('/api/health', (req, res) => res.json({ ok: true }));
+  app.use('/api', apolloHook);
 
   if (config.dashboardPassword) app.use(basicAuth(config.dashboardPassword));
 
   app.use('/api', aiRoutes);
   app.use('/api', lmsInterviewRoutes);
   app.use('/api', openingPresenceRoutes);
+  app.use('/api/hot-feed', hotFeed);
   app.use('/api', apiRoutes);
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 

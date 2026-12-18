@@ -1,0 +1,109 @@
+import express from 'express';
+import { requirePermission } from '../auth.js';
+import { HotPost } from '../hotFeed.js';
+import { hotFeedFilters } from '../hotFeedFilters.js';
+import { config } from '../config.js';
+import { Lookup, apolloReady } from '../hotApollo.js';
+import { contactKey, parseOutcomeInput } from '../outcomes.js';
+import { rosterNames } from './routes.js';
+import { alreadyGiven, alreadyGivenText } from '../alreadyGiven.js';
+
+const router = express.Router();
+router.use(requirePermission('jobs-dashboard'));
+const actor = ({name,email}) => ({name,email});
+function view(post, lookups) {
+  const { _id, __v, activity, postedAt, author, headline, profile, position, text, review, emails, phones, notes, closed, changedBy } = post;
+  const contacts = [];
+  function contact(field, value, source, email) {
+    const key = contactKey(field,value);
+    if (contacts.some(c=>c.field===field && c.key===key)) return;
+    const outcomes = post.assignments.filter(a=>a.field===field && a.key===key && !a.endedAt).map(a=>{
+      const last = a.history.at(-1);
+      return { student:a.student, assignedBy:a.assignedBy, assignedAt:a.assignedAt, status:last?.status ?? '',
+        note:last?.note ?? '', updatedBy:last?.by ?? a.assignedBy, updatedAt:last?.at ?? a.assignedAt, history:a.history };
+    });
+    contacts.push({field,value,key,source,email,outcomes});
+  }
+  for (const phone of phones) contact('phone',phone,'LinkedIn');
+  for (const email of emails) {
+    const found = !phones.length && lookups.get(email);
+    if (found) for (const number of found.phones) contact('phone',number,'Apollo',email);
+    contact('email',email,'LinkedIn');
+    if (!phones.length) contacts.at(-1).lookup = found?.state || (review ? 'review' : !apolloReady() ? 'offline' : closed ? 'paused' : 'queued');
+  }
+  return { id:String(_id), version:__v, url:'https://www.linkedin.com/feed/update/urn:li:activity:'+activity+'/',
+    postedAt, author, headline, profile, position, text, review, contacts, notes, closed, changedBy, hottest:phones.length>0,
+    ...hotFeedFilters(post), archived: post.assignments.filter(a=>a.endedAt) };
+}
+
+async function phoneLookups(posts) {
+  const emails = posts.filter(p=>!p.phones.length).flatMap(p=>p.emails);
+  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state').lean();
+  return new Map(rows.map(r=>[r._id,r]));
+}
+
+router.get('/', async (req,res)=>{
+  const posts = await HotPost.find().sort({postedAt:-1,_id:-1}).lean();
+  const lookups = await phoneLookups(posts);
+  res.set('Cache-Control','private, no-cache').json({posts:posts.map(p=>view(p,lookups)), apollo:apolloReady(), experience:config.experience});
+});
+
+router.put('/:id',express.json({limit:'8kb'}), async (req,res)=>{
+  if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.sendStatus(400);
+  const post = await HotPost.findById(req.params.id);
+  if (!post) return res.status(404).json({error:'Post unavailable.'});
+  const conflict = () => res.status(409).json({error:'This post changed. Check the latest details and try again.'});
+  const body = req.body ?? {};
+  if (body.version !== post.__v) return conflict();
+  const by = actor(req.person);
+  const at = new Date();
+  const fail = error => res.status(400).json({error});
+  const lookups = await phoneLookups([post]);
+  if (body.action === 'close' || body.action === 'reopen') {
+    post.closed = body.action === 'close';
+    post.notes.push({text:post.closed?'Marked done':'Reopened',by,at});
+  } else if (body.action === 'title') {
+    const title = String(body.title??'').trim();
+    if (!title || title.length>180) return fail('Enter a position up to 180 characters.');
+    post.position = title;
+    post.review = false;
+    post.notes.push({text:'Confirmed position: '+title,by,at});
+  } else if (body.action === 'note') {
+    const text = String(body.text??'').trim();
+    if (!text || text.length>1000) return fail('Enter a note up to 1,000 characters.');
+    post.notes.push({text,by,at});
+  } else if (body.action === 'outcome') {
+    const parsed = parseOutcomeInput({...body,job:req.params.id});
+    if (parsed.error) return fail(parsed.error);
+    const input = parsed.value;
+    const {field,key} = input;
+    const contact = view(post.toObject(),lookups).contacts.find(c=>c.field===field && c.key===key);
+    if (!contact) return fail('Select a contact from this post.');
+    let student = input.student;
+    const same = post.assignments.find(a=>!a.endedAt && a.field===field && a.key===key && a.student.toLowerCase()===student.toLowerCase());
+    if (input.add) {
+      if (same) return fail('Already assigned to this student.');
+      if (req.app.locals.lms?.db) {
+        try { student = (await rosterNames(req.app.locals.lms)).get(student.toLowerCase()); }
+        catch { return res.status(503).json({error:'Cannot verify the student list. Please try again.'}); }
+        if (!student) return fail('Choose a student from the list.');
+      }
+      if (!input.again) {
+        const other = await HotPost.exists({ assignments:{$elemMatch:{field,key,student,endedAt:null}} }).collation({locale:'en',strength:2});
+        const given = await alreadyGiven({field,key,student,exceptJobs:[]});
+        if (other || given) return res.status(409).json({code:'already-has',error:other ? student+' already has this contact on another post.' : alreadyGivenText(field,given)});
+      }
+      post.assignments.push({field,key,student,assignedAt:at,assignedBy:by});
+    } else {
+      if (!same) return fail('Assign the student before recording feedback.');
+      if (input.remove) { same.endedAt=at; same.endedBy=by; }
+      else same.history.push({status:input.status,note:input.note,at,by});
+    }
+  } else return fail('Unknown action.');
+  post.changedBy = by;
+  try { await post.save(); } catch (err) { if (err.name==='VersionError') return conflict(); throw err; }
+  const result = view(post.toObject(),lookups);
+  req.app.locals.feedChanged?.(result);
+  res.json(result);
+});
+export default router;
