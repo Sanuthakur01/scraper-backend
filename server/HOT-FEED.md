@@ -1,6 +1,6 @@
 # Hot Feed
 
-The dashboard tab at `/hot-feed` uses the existing `jobs-dashboard` permission, including for assigning and reviewing contacts. It reads its own MongoDB collection. Assignments, closed posts, previous assignments, reviews and team notes stay on the post. They do not change job counts or the Performance leaderboard.
+The dashboard tab at `/hot-feed` uses the `hot-feed` permission for posts, student suggestions, assignments, reviews and live updates. All recognized dashboard roles except `RESEARCH_TEAM` have this permission. It reads its own MongoDB collection. Assignments, closed posts, previous assignments, reviews and team notes stay on the post. They do not change job counts or the Performance leaderboard.
 
 ## Filter LinkedIn posts
 

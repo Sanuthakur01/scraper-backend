@@ -1804,7 +1804,7 @@ export async function rosterNames(store) {
   return names;
 }
 
-async function knownStudents(req) {
+export async function knownStudents(req) {
   if (req?.app?.locals.lms?.db) {
     try {
       return [...(await rosterNames(req.app.locals.lms)).values()].sort((a, b) => a.localeCompare(b));

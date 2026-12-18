@@ -20,12 +20,12 @@ const ROLE_ALIASES = new Map([
 // manage-interviews - the LMS's "Today's Interviews": add, change and take out the day's interviews (the roles the
 //                     LMS's placement page lets in; src/api/lmsInterviews.js)
 export const PERMISSIONS = {
-  SUPER_ADMIN: ['view', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
-  ADMIN: ['view', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
-  PLACEMENT_STAFF: ['view', 'jobs-dashboard', 'edit-hr-details', 'add-jobs', 'manage-interviews'],
+  SUPER_ADMIN: ['view', 'hot-feed', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
+  ADMIN: ['view', 'hot-feed', 'jobs-dashboard', 'performance', 'all-sections', 'edit-hr-details', 'record-outcomes', 'view-ai-usage', 'add-jobs', 'manage-interviews'],
+  PLACEMENT_STAFF: ['view', 'hot-feed', 'jobs-dashboard', 'edit-hr-details', 'add-jobs', 'manage-interviews'],
   RESEARCH_TEAM: ['view', 'jobs-dashboard', 'performance', 'edit-hr-details', 'record-outcomes', 'add-jobs'],
-  STUDENT_MANAGEMENT: ['view'],
-  PRE_PLACEMENT_STAFF: ['view', 'manage-interviews'],
+  STUDENT_MANAGEMENT: ['view', 'hot-feed'],
+  PRE_PLACEMENT_STAFF: ['view', 'hot-feed', 'manage-interviews'],
 };
 
 // The role written in public metadata, as typed there.

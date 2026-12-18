@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { MongoMemoryServer } from 'mongodb-memory-server-core';
+import { WebSocket } from 'ws';
+import { attachHotFeed } from '../src/hotSocket.js';
 import { connectDb, disconnectDb } from '../src/db.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
@@ -19,8 +21,9 @@ before(async()=>{
   await connectDb(mongo.getUri());
   config.dashboardPassword='';
   config.apolloOrigin='https://test.invalid';
-  const app=createApp({ai:null,identify:async req=>({role:req.headers.authorization,name:'Staff',email:'staff@test.test',userId:'u'})});
+  const app=createApp({ai:null,identify:async req=>({role:req.headers.authorization?.replace(/^Bearer /,''),name:'Staff',email:'staff@test.test',userId:'u'})});
   server=app.listen(0);
+  attachHotFeed(server,app);
   base='http://localhost:'+server.address().port+'/api/hot-feed';
   await importFeed([first,second,first]);
 });
@@ -31,14 +34,34 @@ after(async()=>{
 });
 const get = async(role='PLACEMENT_STAFF')=>fetch(base,{headers:{authorization:role}});
 const load = async()=> (await (await get()).json()).posts;
-const put = (p,body)=>fetch(base+'/'+p.id,{method:'PUT',headers:{authorization:'RESEARCH_TEAM','Content-Type':'application/json'},
+const put = (p,body,role='PLACEMENT_STAFF')=>fetch(base+'/'+p.id,{method:'PUT',headers:{authorization:role,'Content-Type':'application/json'},
   body:JSON.stringify({version:p.version,...body})});
 
-test('LinkedIn activity time, distinct posts, member permissions and direct contacts',async()=>{
+function liveAccess(role) {
+  return new Promise((resolve,reject)=>{
+    const ws=new WebSocket(base.replace('http:', 'ws:')+'/live');
+    ws.once('open',()=>ws.send(JSON.stringify({token:role})));
+    ws.once('error',reject);
+    ws.once('message',raw=>{ resolve(JSON.parse(raw.toString()).type); ws.close(); });
+    ws.once('close',code=>resolve(code));
+  });
+}
+
+test('Hot Feed access covers posts, student choices, edits and live updates',async()=>{
+  for(const role of ['RESEARCH_TEAM','UNKNOWN','ADMIN','SUPER_ADMIN','PLACEMENT_STAFF','STUDENT_MANAGEMENT','PRE_PLACEMENT_STAFF']){
+    const allowed=!['RESEARCH_TEAM','UNKNOWN'].includes(role);
+    const status=allowed?200:403;
+    assert.equal((await get(role)).status,status,role);
+    assert.equal((await fetch(base+'/student-suggestions',{headers:{authorization:role}})).status,status,role);
+    const [post]=await load();
+    assert.equal((await put(post,{action:'note',text:'Test note'},role)).status,status,role);
+    assert.equal(await liveAccess(role),allowed?'ready':1008,role);
+  }
+});
+
+test('LinkedIn activity time, distinct posts and direct contacts',async()=>{
   assert.throws(()=>fromLinkedIn({...first,postedAt:second.postedAt}));
   assert.deepEqual(fromLinkedIn(item(1700000000000,'PID %CPU  2345  4312  java\n2026-12-18')).phones,[]);
-  for(const role of ['STUDENT_MANAGEMENT','PRE_PLACEMENT_STAFF']) assert.equal((await get(role)).status,403);
-  for(const role of ['RESEARCH_TEAM','ADMIN','SUPER_ADMIN','PLACEMENT_STAFF']) assert.equal((await get(role)).status,200);
   const posts=await load();
   assert.equal(posts.length,2);
   assert.equal(posts[0].postedAt,second.postedAt);

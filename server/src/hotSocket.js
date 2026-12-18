@@ -34,7 +34,7 @@ export function attachHotFeed(server, app) {
           if (ws.authenticating || typeof data.token!=='string' || !data.token) return ws.close(1008);
           ws.authenticating=true;
           const person=await app.locals.identify({headers:{authorization:'Bearer '+data.token}});
-          if (!can(person.role,'jobs-dashboard')) return ws.close(1008);
+          if (!can(person.role,'hot-feed')) return ws.close(1008);
           if (ws.readyState!==WebSocket.OPEN) return;
           clearTimeout(deadline);
           ws.person=person;
