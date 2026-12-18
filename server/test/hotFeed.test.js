@@ -128,3 +128,28 @@ test('Apollo phone is linked to its source email, never marked Hottest or substi
   assert.equal(post.contacts.length,2);
   assert.equal(await Lookup.countDocuments(),1);
 });
+
+test('Review counts assignments by IST day, including removed rows and later feedback, for admins only',async()=>{
+  const start=Date.parse('2024-02-29T00:00:00+05:30');
+  const assignment=offset=>({
+    key:'jobs@staff.test', field:'email', student:'Student One', assignedAt:new Date(start+offset),
+    assignedBy:{name:'Team Member'}, history:[],
+  });
+  const report=(role,query='')=>fetch(base+'/report?from=2024-02-29'+query,{headers:{authorization:role}});
+  for (const role of ['RESEARCH_TEAM','PRE_PLACEMENT_STAFF','STUDENT_MANAGEMENT','PLACEMENT_STAFF']) {
+    assert.equal((await report(role)).status,403);
+  }
+  await HotPost.updateOne({position:'Production Support Engineer'},{$push:{assignments:{$each:[
+    assignment(-1),assignment(86400000),{...assignment(0),endedAt:new Date(start+2000)}
+  ]}}});
+  await HotPost.updateOne({position:'Application Support Engineer'},{$push:{assignments:{$each:[
+    {...assignment(86399999),history:[{status:'dnp',at:new Date(start+86401000)},{status:'cv-shared',at:new Date(start+86402000)}]}
+  ]}}});
+  const all=await (await report('ADMIN','&view=all')).json();
+  assert.equal(all.rows.length,2);
+  assert.equal(all.rows[0].history.at(-1).status,'cv-shared');
+  assert.equal(all.rows[1].endedAt,new Date(start+2000).toISOString());
+  assert.equal((await (await report('SUPER_ADMIN')).json()).rows[0].id,all.rows[0].id);
+  assert.deepEqual((await (await report('ADMIN','&view=nonfiltered')).json()).rows.map(r=>r.id),[all.rows[1].id]);
+  assert.equal((await report('ADMIN','&to=2024-02-28')).status,400);
+});

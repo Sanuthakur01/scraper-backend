@@ -17,6 +17,7 @@ const schema = new mongoose.Schema({
   changedBy: person,
 }, { timestamps: true, optimisticConcurrency: true });
 schema.index({ updatedAt: -1 });
+schema.index({ 'assignments.assignedAt': -1 });
 export const HotPost = mongoose.model('HotPost', schema);
 
 // Each LinkedIn activity has one stable ID, even if multiple searches returned it.

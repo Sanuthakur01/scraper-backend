@@ -203,7 +203,7 @@ function customRange(query) {
 
 // A period of the activity record (people's changes, not collected jobs), so its days end today (IST),
 // not on the latest collection day: ?days=N is today and the N-1 days before; or ?from=&to=.
-function activityRange(query) {
+export function activityRange(query) {
   const custom = customRange(query);
   if (custom) return custom;
   const days = clampDays(query.days, 1, MAX_RANGE_DAYS);

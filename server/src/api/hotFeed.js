@@ -5,11 +5,17 @@ import { hotFeedFilters } from '../hotFeedFilters.js';
 import { config } from '../config.js';
 import { Lookup, apolloReady } from '../hotApollo.js';
 import { contactKey, parseOutcomeInput } from '../outcomes.js';
-import { knownStudents, rosterNames } from './routes.js';
+import { activityRange, knownStudents, rosterNames } from './routes.js';
+import { hotFeedReport } from '../hotFeedReport.js';
 import { alreadyGiven, alreadyGivenText } from '../alreadyGiven.js';
 
 const router = express.Router();
 router.use(requirePermission('hot-feed'));
+
+router.get('/report', requirePermission('all-sections'), async (req,res)=>{
+  const range = activityRange(req.query);
+  res.set('Cache-Control','private, no-store').json(await hotFeedReport(range, req.query.view));
+});
 
 // The feed can assign students without granting permission to edit job openings.
 router.get('/student-suggestions', async (req,res)=>{

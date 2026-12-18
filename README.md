@@ -53,7 +53,7 @@ npm run collect ──┬─► LinkedIn   (Apify: valig/linkedin-jobs-scraper) 
 The dashboard reads from MongoDB. It is a Next.js + TypeScript app in `client/`, built to static files that the Express API in `server/` serves, so one Render service hosts both.
 
 **Sign-in and roles (Clerk).** The dashboard opens with a sign-in box; nothing of it, and none of its data, loads before someone has signed in with an allowed role.
-- Clerk public metadata controls dashboard access. Set the user's public `role` in Clerk. `SUPER_ADMIN` and `ADMIN` have all sections. `PLACEMENT_STAFF` has Home and the jobs dashboard. `RESEARCH_TEAM` also has Performance. `STUDENT_MANAGEMENT` and `PRE_PLACEMENT_STAFF` have Home only. Existing pre-placement aliases still work.
+- Clerk public metadata controls dashboard access. Set the user's public `role` in Clerk. `SUPER_ADMIN` and `ADMIN` have all sections. `PLACEMENT_STAFF` has Home, the jobs dashboard and Hot Feed. `RESEARCH_TEAM` has Home, the jobs dashboard and Performance. `STUDENT_MANAGEMENT` and `PRE_PLACEMENT_STAFF` have Home and Hot Feed. Existing pre-placement aliases still work.
 - Anyone else who signs in sees **No access yet**, with their email and their current role, a **Sign out** button and **Check again** (for after an admin has set the role).
 - Sign-ups are restricted in Clerk, so the sign-in box offers no sign-up; accounts are created or invited in Clerk.
 - The top bar shows the signed-in person's role and an account menu (profile, sign out).
