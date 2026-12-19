@@ -9,7 +9,7 @@ import { config } from '../src/config.js';
 import { HotPost, fromLinkedIn, importFeed } from '../src/hotFeed.js';
 import { requestPhone, Lookup } from '../src/hotApollo.js';
 
-let mongo, server, base;
+let mongo, server, base, app;
 const item = (time, text) => ({
   postedAt:new Date(time).toISOString(), postUrn:'urn:li:activity:'+String(BigInt(time)<<22n),
   authorName:'Recruiter', authorLinkedinUrl:'https://www.linkedin.com/in/test', text,
@@ -21,7 +21,7 @@ before(async()=>{
   await connectDb(mongo.getUri());
   config.dashboardPassword='';
   config.apolloOrigin='https://test.invalid';
-  const app=createApp({ai:null,identify:async req=>({role:req.headers.authorization?.replace(/^Bearer /,''),name:'Staff',email:'staff@test.test',userId:'u'})});
+  app=createApp({ai:null,identify:async req=>({role:req.headers.authorization?.replace(/^Bearer /,''),name:'Staff',email:'staff@test.test',userId:'u'})});
   server=app.listen(0);
   attachHotFeed(server,app);
   base='http://localhost:'+server.address().port+'/api/hot-feed';
@@ -152,4 +152,82 @@ test('Review counts assignments by IST day, including removed rows and later fee
   assert.equal((await (await report('SUPER_ADMIN')).json()).rows[0].id,all.rows[0].id);
   assert.deepEqual((await (await report('ADMIN','&view=nonfiltered')).json()).rows.map(r=>r.id),[all.rows[1].id]);
   assert.equal((await report('ADMIN','&to=2024-02-28')).status,400);
+});
+
+const lookup=(p,email,role='PLACEMENT_STAFF',retryAt)=>fetch(base+'/'+p.id+'/apollo',{
+  method:'POST',headers:{authorization:role,'Content-Type':'application/json'},body:JSON.stringify({email,retryAt}),
+});
+
+test('Apollo requires an email on a phone-free post, shares a single lookup, and returns an assignable number',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;delete app.locals.apolloFetch;});
+  config.apolloKey='';
+  const email='hr@fresh.test';
+  await importFeed([item(1700001200000,'Check this post '+email+' second@fresh.test'),
+    item(1700001300000,'Hiring Data Analyst '+email)]);
+  const [other,post,withPhone]=await load();
+  assert.equal(post.review,true);
+  assert.equal(post.contacts[0].lookup,'offline');
+  assert.equal((await lookup(post,email)).status,503);
+  assert.equal(await Lookup.findById(email),null);
+  config.apolloKey='test-only-key';
+  let calls=0,hook;
+  app.locals.apolloFetch=async (url,opts)=>{
+    calls++;
+    const body=JSON.parse(opts.body);
+    hook=new URL(body.webhook_url).pathname;
+    assert.equal(opts.headers['x-api-key'],config.apolloKey);
+    assert.equal(body.email,email);
+    assert.equal(body.reveal_phone_number,true);
+    return Response.json({person:{phone:'+18005551234'}});
+  };
+  assert.equal((await load())[0].contacts[0].lookup,'ready');
+  assert.equal((await lookup(post,email,'RESEARCH_TEAM')).status,403);
+  assert.equal((await lookup(post,'made-up@fresh.test')).status,400);
+  assert.equal((await lookup(withPhone,'team@staff.test')).status,409);
+  assert.equal(calls,0);
+  await Promise.all([lookup(post,email),lookup(other,email.toUpperCase()),lookup(post,email)]);
+  assert.equal(calls,1);
+  assert.equal((await load())[0].contacts[0].lookup,'pending');
+  const result=await fetch(new URL(hook,base),{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({people:[{status:'success',phone_numbers:[
+      {type_cd:'work_direct',sanitized_number:'+12025550177',status_cd:'valid_number'},
+      {type_cd:'mobile',sanitized_number:'+12025550178',status_cd:'invalid_number'},
+    ]}]})});
+  assert.equal(result.status,200);
+  const [linked,updated]=await load();
+  assert.equal(linked.contacts[0].source,'Apollo');
+  assert.equal(updated.contacts[0].email,email);
+  assert.equal(updated.contacts[0].value,'+12025550177');
+  assert.equal(updated.contacts.length,3);
+  assert.equal(updated.contacts.some(c=>c.lookup),false);
+  assert.equal(updated.hottest,false);
+  assert.equal(updated.review,true);
+  assert.equal((await lookup(updated,'second@fresh.test')).status,409);
+  assert.equal(calls,1);
+  const assigned=await put(updated,{action:'outcome',field:'phone',value:updated.contacts[0].value,student:'Student Two',add:true});
+  assert.equal(assigned.status,200);
+  assert.equal((await assigned.json()).contacts[0].outcomes[0].student,'Student Two');
+});
+
+test('Apollo failures need an explicit retry and no-match results are cached',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;delete app.locals.apolloFetch;});
+  config.apolloKey='test-only-key';
+  const email='missing@fresh.test';
+  await importFeed([item(1700001400000,'Hiring Data Scientist '+email)]);
+  const [post]=await load();
+  let calls=0;
+  app.locals.apolloFetch=async()=>++calls===1?new Response(null,{status:429}):Response.json({person:null});
+  const start=retryAt=>lookup(post,email,'STUDENT_MANAGEMENT',retryAt);
+  assert.equal((await (await start()).json()).state,'failed');
+  const failed=(await load())[0].contacts[0];
+  assert.equal(failed.lookup,'failed');
+  assert.ok(failed.retryAt);
+  assert.equal((await start()).status,409);
+  assert.equal(calls,1);
+  await Promise.all([start(failed.retryAt),start(failed.retryAt)]);
+  assert.equal((await (await start()).json()).state,'missing');
+  assert.equal(calls,2);
+  assert.equal((await load())[0].contacts[0].lookup,'missing');
 });

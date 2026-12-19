@@ -34,12 +34,14 @@ Install backend dependencies from the root lockfile and deploy the server and cl
 
 ## Review Hot Feed assignments
 
-Admins can open the Hot Feed summary on the Review board or go directly to `/review?report=hot-feed`. Choose **All** for Filtered and Non-filtered posts together. Dates use the time the assignment was made in IST. A post published earlier can have an assignment in the selected period.
+Admins can open the Hot Feed summary on the Review board or go directly to `/review?report=hot-feed`. Both show combined totals alongside Filtered and Non-filtered counts, independent of the dashboard switch. Dates use the time the assignment was made in IST. A post published earlier can have an assignment in the selected period.
 
 Active assignments exclude removals. Feedback and CV counts use each active assignment's latest remark, including updates made after the selected dates. Click a count to see its assignments, earlier remarks and LinkedIn links. The full CSV includes removals. Export results uses the current detail filters and includes rows beyond the first page.
 
 ## Connect Apollo
 
-On the server only, set `APOLLO_API_KEY` with People Enrichment access and `APOLLO_PUBLIC_ORIGIN` to the public HTTPS API origin without /api or a trailing slash. Restarting with both values enables automatic credit-consuming lookups, including eligible existing rows. Allow HTTPS POST to `/api/hot-feed/apollo/<token>` and exclude the callback path from request logs because it includes a one-time secret. [Apollo phone lookup documentation](https://docs.apollo.io/docs/retrieve-mobile-phone-numbers-for-contacts).
+Deploy the manual lookup backend before enabling Apollo. Stop any old workers first, since older versions automatically process the backlog. Set `APOLLO_API_KEY` with People Enrichment access and `APOLLO_PUBLIC_ORIGIN` on the server only. Use the public HTTPS origin of this backend, for example `https://api.example.org`, without a path. Restart the server. Allow HTTPS POST to `/api/hot-feed/apollo/<token>` and exclude the callback path from request logs because it includes a one-time secret. [Apollo phone lookup documentation](https://docs.apollo.io/docs/retrieve-mobile-phone-numbers-for-contacts).
 
-Each distinct email on open, email-only hiring posts is looked up once. Confirm an uncertain post's position before lookup. Results are associated with the queried mailbox, which may belong to someone other than the post author. Only validated mobile or direct work numbers from the callback appear as Apollo contacts. An employer switchboard in the initial response does not qualify. Failed and missing lookups remain visible and are not retried automatically. No Apollo number earns a Hottest badge.
+In **Hot Feed → Email only**, click **Add contact from Apollo** under the relevant address. Check the original post first if the mailbox owner is unclear. A click sends only the selected email for enrichment and may use Apollo credits. Staff can also do this from the assignment panel. Loading a post, importing it or confirming its title never starts a lookup.
+
+Results are shared across posts with the same email. Verified mobile and direct numbers appear automatically with the source email and can be assigned like other contacts. The Hottest badge is reserved for numbers in the original post. A missing result is cached. Failed requests and callbacks that time out after an hour can be retried manually. A retry may consume additional credits.

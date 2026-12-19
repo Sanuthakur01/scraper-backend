@@ -3,7 +3,7 @@ import { requirePermission } from '../auth.js';
 import { HotPost } from '../hotFeed.js';
 import { hotFeedFilters } from '../hotFeedFilters.js';
 import { config } from '../config.js';
-import { Lookup, apolloReady } from '../hotApollo.js';
+import { Lookup, apolloReady, requestPhone } from '../hotApollo.js';
 import { contactKey, parseOutcomeInput } from '../outcomes.js';
 import { activityRange, knownStudents, rosterNames } from './routes.js';
 import { hotFeedReport } from '../hotFeedReport.js';
@@ -37,11 +37,17 @@ function view(post, lookups) {
     contacts.push({field,value,key,source,email,outcomes});
   }
   for (const phone of phones) contact('phone',phone,'LinkedIn');
+  const hasPhone = phones.length > 0 || emails.some(email=>lookups.get(email)?.state==='found');
   for (const email of emails) {
-    const found = !phones.length && lookups.get(email);
-    if (found) for (const number of found.phones) contact('phone',number,'Apollo',email);
+    const found = lookups.get(email);
+    if (!phones.length && found?.state==='found') for (const number of found.phones) contact('phone',number,'Apollo',email);
     contact('email',email,'LinkedIn');
-    if (!phones.length) contacts.at(-1).lookup = found?.state || (review ? 'review' : !apolloReady() ? 'offline' : closed ? 'paused' : 'queued');
+    if (!hasPhone) {
+      const c = contacts.at(-1);
+      c.lookup = found?.state || 'ready';
+      if (['ready','failed'].includes(c.lookup) && !apolloReady()) c.lookup = 'offline';
+      if (c.lookup==='failed') c.retryAt = found.updatedAt;
+    }
   }
   return { id:String(_id), version:__v, url:'https://www.linkedin.com/feed/update/urn:li:activity:'+activity+'/',
     postedAt, author, headline, profile, position, text, review, contacts, notes, closed, changedBy, hottest:phones.length>0,
@@ -50,7 +56,7 @@ function view(post, lookups) {
 
 async function phoneLookups(posts) {
   const emails = posts.filter(p=>!p.phones.length).flatMap(p=>p.emails);
-  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state').lean();
+  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt').lean();
   return new Map(rows.map(r=>[r._id,r]));
 }
 
@@ -58,6 +64,27 @@ router.get('/', async (req,res)=>{
   const posts = await HotPost.find().sort({postedAt:-1,_id:-1}).lean();
   const lookups = await phoneLookups(posts);
   res.set('Cache-Control','private, no-cache').json({posts:posts.map(p=>view(p,lookups)), apollo:apolloReady(), experience:config.experience});
+});
+
+router.post('/:id/apollo',express.json({limit:'2kb'}), async (req,res)=>{
+  if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(400).json({error:'Invalid post.'});
+  const post = await HotPost.findById(req.params.id).lean();
+  if (!post) return res.status(404).json({error:'Post unavailable.'});
+  const email = typeof req.body?.email==='string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email || !post.emails.includes(email)) return res.status(400).json({error:'Select an email from this post.'});
+  const lookups = await phoneLookups([post]);
+  if (post.phones.length || post.emails.some(e=>lookups.get(e)?.state==='found')) {
+    return res.status(409).json({error:'This post already has a phone number.'});
+  }
+  const previous = lookups.get(email);
+  if (previous?.state==='pending' || previous?.state==='missing') return res.json({state:previous.state});
+  if (!apolloReady()) return res.status(503).json({error:'Apollo is not connected. Ask an admin to complete setup.'});
+  if (previous?.state==='failed' && req.body.retryAt!==previous.updatedAt.toISOString()) {
+    return res.status(409).json({error:'The lookup failed. Check the latest result before retrying.'});
+  }
+  await requestPhone(email,req.app.locals.apolloFetch,previous?.updatedAt);
+  const result = await Lookup.findById(email,'state').lean();
+  res.status(result.state==='pending'?202:200).json({state:result.state});
 });
 
 router.put('/:id',express.json({limit:'8kb'}), async (req,res)=>{

@@ -4,7 +4,7 @@ import { createApp } from './app.js';
 import { createLmsStore } from './lmsInterviews.js';
 import { ContactOutcome } from './models.js';
 import { attachHotFeed } from './hotSocket.js';
-import { startApollo } from './hotApollo.js';
+import { startApolloExpiry } from './hotApollo.js';
 
 await connectDb();
 // The follow-ups' unique index: one per number and student (it was one per number until 27 Oct 2026, when a
@@ -19,4 +19,4 @@ const server = app.listen(config.port, () => {
   console.log(lms ? 'Interviews: from the LMS database (all_interviews).' : 'Interviews: from the interview sheet (LMS_MONGO_URI not set).');
 });
 attachHotFeed(server, app);
-startApollo();
+startApolloExpiry();
