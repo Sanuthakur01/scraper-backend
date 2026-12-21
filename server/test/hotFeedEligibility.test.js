@@ -7,7 +7,7 @@ import { collectEligible, hotFeedSearches } from '../src/hotFeedSearch.js';
 
 const check = (text, position = 'Data Analyst') => checkHotPost({ position, text }, []);
 
-test('require a salary floor in rupees and annualize monthly salaries', () => {
+test('annualize monthly salaries and exclude stated offers below ₹6 LPA', () => {
   for (const [pay, expected] of [
     ['₹6 LPA', 6], ['6–10 LPA', 6], ['₹ 6.5 to ₹ 8 Lakhs per annum', 6.5],
     ['Rs. 7 LPA - 12 LPA', 7], ['6+ L.P.A.', 6], ['INR 600000/year', 6],
@@ -16,13 +16,27 @@ test('require a salary floor in rupees and annualize monthly salaries', () => {
     ['₹8 LPA\nSalary: ₹7 LPA', 7], ['𝗖𝗧𝗖: 𝟲 𝗟𝗣𝗔', 6],
   ]) assert.equal(check('Hiring\n'+pay).salaryMinLpa, expected, pay);
   for (const pay of [
-    'competitive', '5.99–8 LPA', '₹4 LPA – ₹6 LPA','₹25,000 – ₹75,000 per month',
+    '5.99–8 LPA', '₹4 LPA – ₹6 LPA','₹25,000 – ₹75,000 per month',
+    '₹8 LPA\n₹5 LPA', 'between 5 and 9 LPA', '₹4L-₹8 LPA',
+    '₹5,00,000 – ₹8,00,000 per year', '₹49,999/month', 'Up to ₹5 LPA', '₹4 LPA max',
+  ]) assert.equal(check(pay).rejectReason,'salary-below-6',pay);
+});
+
+test('unknown salaries are allowed without bypassing other Hot Feed checks', () => {
+  for (const pay of [
+    '', 'competitive', 'salary negotiable', 'Role A: 6 LPA\nRole B: up to 8 LPA',
     'CTC up to ₹12 LPA', 'Upto 7 LPA', 'Max: 8 LPA', '₹8 LPA maximum',
-    'Current CTC 9 LPA','estimated salary: ₹8 LPA', '₹8 LPA\n₹5 LPA',
-    'between 5 and 9 LPA', '₹4L-₹8 LPA', '₹7 lakh users', '₹9 LPA (max)', 'Up to\n₹12 LPA',
-    '₹5,00,000 – ₹8,00,000 per year', '5,5 LPA',
-    '₹49,999/month', 'USD 80000/year', 'Stipend: ₹65000/month', '+91 9900000000',
-  ]) assert.ok(check(pay).rejectReason, pay);
+    'Current CTC 9 LPA','estimated salary: ₹8 LPA', '₹7 lakh users', '₹9 LPA (max)', 'Up to\n₹12 LPA',
+    '5,5 LPA', 'USD 80000/year', 'Stipend: ₹65000/month', '+91 9900000000',
+  ]) {
+    const post=hotFeedFilters({position:'Data Analyst',text:'Location: Pune\n'+pay});
+    assert.equal(post.salaryMinLpa,null,pay);
+    assert.equal(post.leftOutBy,null,pay);
+  }
+  assert.equal(check('Hiring interns').rejectReason,'internship');
+  assert.equal(check('Hiring Data Scientist\n5 years').rejectReason,'data-science-experience');
+  assert.equal(hotFeedFilters({position:'Data Scientist',text:'Pune\n1–3 years'}).leftOutBy,null);
+  assert.equal(hotFeedFilters({position:'Data Analyst',text:'New York'}).leftOutBy,'india-unconfirmed');
 });
 
 test('internship exclusions apply across all roles including mixed posts and hashtags', () => {
@@ -58,11 +72,11 @@ test('imports keep both views after time and activity deduplication', () => {
   const item = (text, ms) => ({text, postedAt:new Date(end-ms), postUrn:'urn:li:activity:'+String(BigInt(end-ms)<<22n)});
   const valid = item('Hiring Data Analyst\nLocation: Pune\n6 LPA',0);
   const posts = prepareFeed([valid,valid,item('Internship\n12 LPA',1),
-    item('Hiring Data Scientist\n5 years\n10 LPA',2),item('Hiring SRE',3),
+    item('Hiring Data Scientist\n5 years\n10 LPA',2),item('Hiring SRE\nLocation: Pune',3),
     item('Hiring Data Analyst\n4–10 LPA',4),item('Hiring Data Analyst\n7 LPA',86400001)],end);
   assert.equal(posts.length,5);
   const views = posts.map(hotFeedFilters);
-  assert.deepEqual(views.map(p=>p.leftOutBy),[null,'internship','data-science-experience','salary-unconfirmed','salary-below-6']);
+  assert.deepEqual(views.map(p=>p.leftOutBy),[null,'internship','data-science-experience',null,'salary-below-6']);
   assert.equal(views[4].salaryMinLpa,4);
   assert.equal(hotFeedFilters({position:'Data Scientist', text:'Pune\nExperience: 1-3.5 years\n6 LPA'}).leftOutBy,null);
 });

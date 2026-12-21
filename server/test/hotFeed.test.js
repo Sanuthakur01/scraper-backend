@@ -235,10 +235,10 @@ test('Apollo failures need an explicit retry and no-match results are cached',as
 });
 
 test('non-filtered rows stay visible and assignable, and title edits can change the view',async()=>{
-  const raw={...item(1700001600000,''),text:'Hiring Data Analyst\nLocation: Pune\nnonfiltered@staff.test'};
+  const raw={...item(1700001600000,''),text:'Hiring Data Analyst\nLocation: Pune\n4 LPA\nnonfiltered@staff.test'};
   assert.deepEqual(await importFeed([raw]),{unique:1,inserted:1});
   const [post]=await load();
-  assert.equal(post.leftOutBy,'salary-unconfirmed');
+  assert.equal(post.leftOutBy,'salary-below-6');
   const response=await put(post,{action:'outcome',add:true,field:'email',value:'nonfiltered@staff.test',student:'Student One'});
   assert.equal(response.status,200);
   const updated=await response.json();

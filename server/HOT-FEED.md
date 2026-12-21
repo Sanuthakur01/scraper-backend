@@ -6,7 +6,9 @@ The dashboard tab at `/hot-feed` uses the `hot-feed` permission for posts, stude
 
 Hot Feed uses the dashboard's Filtered, Non-filtered and All switch. The API derives course matches, cities, experience and the exclusion reason when it reads a post or returns an edit. Existing posts need no migration. Editing a position can change its course immediately.
 
-Only Filtered requires a stated minimum of ₹6 LPA and excludes internship-related posts, including mixed hiring announcements. The filter checks the lower end of each salary range and annualizes explicit monthly rupee amounts. Missing pay, estimates alone and upper limits alone go to Non-filtered. For Data Science, the stated experience must fall entirely within 1–3.5 years inclusive. Missing experience and open-ended requirements such as `2+ years` go to Non-filtered.
+Filtered allows missing or unconfirmed pay. It excludes offers with a stated minimum or cap below ₹6 LPA and internship-related posts, including mixed hiring announcements. The filter annualizes explicit monthly rupee amounts. For Data Science, the stated experience must fall entirely within 1–3.5 years inclusive. Missing experience and open-ended requirements such as `2+ years` go to Non-filtered.
+
+Choose All and then Salary unconfirmed to see non-internship posts without a confirmed salary floor, including those that miss other Filtered requirements.
 
 Filtered also requires a supported course, an Indian location and the usual employer and minimum experience checks. Courses other than Data Science still allow unstated experience. LinkedIn feed searches are worldwide, so "Remote" alone cannot confirm an Indian location. The importer accepts an explicit boolean `fromExtraSearch` for posts found only by an extra search. Non-filtered contains every post that misses any check. All combines both views. Staff can still edit posts, assign contacts and record feedback in either view.
 
