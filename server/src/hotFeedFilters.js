@@ -1,4 +1,5 @@
 import { classifyTitle } from './classify.js';
+import { checkHotPost } from './hotFeedEligibility.js';
 import { addedJobReason, isExcludedCompany } from './config/filters.js';
 import { isSreTitle } from './config/roleBoxes.js';
 import { experienceBand, isIndiaLocation, knownCities, parseExperience } from './normalize.js';
@@ -47,8 +48,9 @@ export function hotFeedFilters(post) {
   const text = post.text.normalize('NFKC').replace(/[\u200b-\u200d\ufeff*#]/g, '');
   const position = (post.position || '').normalize('NFKC');
   const { courses, isSre } = classifyPositions(position);
+  const { salaryMinLpa, experience, rejectReason } = checkHotPost(post, courses);
   const stated = text.match(/\b(?:experience|exp|yoe)(?:\s+required)?\s*[:–-]\s*(\d{1,2}\s*\+?)\s*(?:years?|yrs?)\b/i);
-  const { min, max } = parseExperience(position, stated && 'Minimum ' + stated[1] + ' years', text);
+  const { min, max } = experience ?? parseExperience(position, stated && 'Minimum ' + stated[1] + ' years', text);
   // Unlike the India-only job searches, LinkedIn post searches are worldwide.
   // Prefer the job location over incidental mentions in the recruiter signature.
   const locations = [...text.matchAll(/(?:📍|\b(?:job |work )?locations?\s*[:–-])\s*([^\n|;]+)/gi)];
@@ -56,10 +58,9 @@ export function hotFeedFilters(post) {
   const cities = knownCities(location);
   const inIndia = isIndiaLocation(location, { indiaOnlySearch: false });
   const { company, hrName } = postNames(post, text);
-  // Missing experience is allowed in Hot Feed. Explicit limits and extra
-  // search exclusions still apply, just as they do for openings.
-  const reason = addedJobReason({ company, experienceMin: min })
+  const reason = rejectReason ?? addedJobReason({ company, experienceMin: min })
     ?? (post.fromExtraSearch ? 'extra-search' : null);
-  const leftOutBy = !courses.length ? 'no-course' : reason || (!inIndia ? 'india-unconfirmed' : null);
-  return { company, hrName, courses, isSre, cities, experienceMin: min, experienceMax: max, experienceBand: experienceBand(min), leftOutBy };
+  const leftOutBy = reason ?? (!courses.length ? 'no-course' : !inIndia ? 'india-unconfirmed' : null);
+  return { company, hrName, courses, isSre, cities, salaryMinLpa, experienceMin: min, experienceMax: max,
+    experienceBand: experienceBand(min == null ? null : Math.floor(min)), leftOutBy };
 }

@@ -12,10 +12,10 @@ import { requestPhone, Lookup } from '../src/hotApollo.js';
 let mongo, server, base, app;
 const item = (time, text) => ({
   postedAt:new Date(time).toISOString(), postUrn:'urn:li:activity:'+String(BigInt(time)<<22n),
-  authorName:'Recruiter', authorLinkedinUrl:'https://www.linkedin.com/in/test', text,
+  authorName:'Recruiter', authorLinkedinUrl:'https://www.linkedin.com/in/test', text:text+'\nSalary: 6 LPA',
 });
 const first = item(1700000000000, 'Hiring: Production Support Engineer\njobs@staff.test');
-const second = item(1700000600000, 'Hiring: Application Support Engineer\nCompany: Example Labs\nLocation: Chennai\nPhone: +91 76543 21890\nteam@staff.test');
+const second = item(1700000600000, 'Hiring: Application Support Engineer\nCompany: Example Labs\nLocation: Chennai\nExperience: 2 years\nPhone: +91 76543 21890\nteam@staff.test');
 before(async()=>{
   mongo=await MongoMemoryServer.create();
   await connectDb(mongo.getUri());
@@ -72,7 +72,9 @@ test('LinkedIn activity time, distinct posts and direct contacts',async()=>{
   assert.equal(posts[0].leftOutBy,null);
   assert.equal(posts[0].company,'Example Labs');
   assert.equal(posts[0].hrName,'Recruiter');
-  assert.equal(posts[0].experienceBand,'unknown');
+  assert.equal(posts[0].experienceBand,'2');
+  assert.equal(posts[1].experienceBand,'unknown');
+  assert.equal(posts[0].salaryMinLpa,6);
   assert.equal(posts[1].leftOutBy,'india-unconfirmed');
 });
 
@@ -215,7 +217,7 @@ test('Apollo failures need an explicit retry and no-match results are cached',as
   t.after(()=>{config.apolloKey=key;delete app.locals.apolloFetch;});
   config.apolloKey='test-only-key';
   const email='missing@fresh.test';
-  await importFeed([item(1700001400000,'Hiring Data Scientist '+email)]);
+  await importFeed([item(1700001400000,'Hiring Data Scientist '+email+'\nExperience: 1-3.5 years')]);
   const [post]=await load();
   let calls=0;
   app.locals.apolloFetch=async()=>++calls===1?new Response(null,{status:429}):Response.json({person:null});
@@ -230,4 +232,20 @@ test('Apollo failures need an explicit retry and no-match results are cached',as
   assert.equal((await (await start()).json()).state,'missing');
   assert.equal(calls,2);
   assert.equal((await load())[0].contacts[0].lookup,'missing');
+});
+
+test('non-filtered rows stay visible and assignable, and title edits can change the view',async()=>{
+  const raw={...item(1700001600000,''),text:'Hiring Data Analyst\nLocation: Pune\nnonfiltered@staff.test'};
+  assert.deepEqual(await importFeed([raw]),{unique:1,inserted:1});
+  const [post]=await load();
+  assert.equal(post.leftOutBy,'salary-unconfirmed');
+  const response=await put(post,{action:'outcome',add:true,field:'email',value:'nonfiltered@staff.test',student:'Student One'});
+  assert.equal(response.status,200);
+  const updated=await response.json();
+  assert.equal(updated.contacts[0].outcomes.length,1);
+  const filtered=(await load()).find(p=>!p.leftOutBy);
+  const changed=await (await put(filtered,{action:'title',title:'Data Analyst Intern'})).json();
+  assert.equal(changed.leftOutBy,'internship');
+  const restored=await (await put(changed,{action:'title',title:filtered.position})).json();
+  assert.equal(restored.leftOutBy,null);
 });

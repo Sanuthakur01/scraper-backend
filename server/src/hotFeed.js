@@ -66,11 +66,19 @@ export function fromLinkedIn(item) {
   };
 }
 
-export async function importFeed(items) {
-  const posts = [...new Map(items.map(item => {
+export function prepareFeed(items, end = null) {
+  const unique = new Map();
+  for (const item of items) {
     const post = fromLinkedIn(item);
-    return [post.activity, post];
-  })).values()];
+    if (end !== null && (+post.postedAt > end || +post.postedAt < end - 86400000)) continue;
+    unique.set(post.activity, post);
+  }
+  return [...unique.values()];
+}
+
+export async function importFeed(items, end = null) {
+  const posts = prepareFeed(items, end);
+  if (!posts.length) return { unique: 0, inserted: 0 };
   await HotPost.init();
   // Replays never change an edited title, contact or assignment.
   const result = await HotPost.bulkWrite(posts.map(post => ({ updateOne: {

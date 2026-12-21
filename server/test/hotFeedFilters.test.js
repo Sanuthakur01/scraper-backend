@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { hotFeedFilters } from '../src/hotFeedFilters.js';
 import { fromLinkedIn } from '../src/hotFeed.js';
 
-const classify = (position, text, other = {}) => hotFeedFilters({ position, text, ...other });
+const classify = (position, text, other = {}) => hotFeedFilters({ position, text:text+'\nSalary: 6 LPA', ...other });
 
 test('Hot Feed uses the opening experience rules and known city names', () => {
   const role = 'Application Support Engineer';
@@ -22,8 +22,8 @@ test('Hot Feed uses the opening experience rules and known city names', () => {
   ]) assert.equal(classify(role,text).leftOutBy, reason, text);
 });
 
-test('missing experience is allowed for all feed courses without bypassing the other rules', () => {
-  for (const title of ['Data Analyst','Data Scientist','L1/L2 Engineer']) {
+test('missing experience is allowed outside Data Science without bypassing the other rules', () => {
+  for (const title of ['Data Analyst','L1/L2 Engineer']) {
     assert.equal(classify(title,'Location: Pune').leftOutBy,null);
     assert.equal(classify(title,'Location: Pune',{fromExtraSearch:true}).leftOutBy,'extra-search');
     assert.equal(classify(title,'Infosys is hiring in Pune').leftOutBy,'big-company');
