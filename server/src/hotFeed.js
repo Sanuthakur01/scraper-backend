@@ -1,5 +1,7 @@
 import mongoose from 'mongoose';
 import { contactsInText, phoneKey } from './normalize.js';
+import { hotFeedFilters } from './hotFeedFilters.js';
+import { config } from './config.js';
 
 const person = { name: String, email: String };
 const assignment = new mongoose.Schema({
@@ -15,10 +17,49 @@ const schema = new mongoose.Schema({
   assignments: [assignment], notes: [{ text: String, at: Date, by: person }],
   closed: { type: Boolean, default: false },
   changedBy: person,
+  feedIndex: mongoose.Schema.Types.Mixed,
 }, { timestamps: true, optimisticConcurrency: true });
+schema.index({ postedAt:-1, _id:-1 });
+schema.index({ 'feedIndex.filtered':1, postedAt:-1, _id:-1 });
+schema.index({ 'feedIndex.version':1 });
 schema.index({ updatedAt: -1 });
 schema.index({ 'assignments.assignedAt': -1 });
+
+// Bump the revision when the classification rules change. Only derived fields
+// are cached. Assignment, feedback and Apollo status are always read live.
+const revision = () => '1:'+config.experience.min+':'+config.experience.max;
+function indexFields(post) {
+  const fields = hotFeedFilters(post);
+  return { ...fields, filtered: !fields.leftOutBy, version: revision(),
+    phoneKeys: [...new Set(post.phones.map(p=>phoneKey(p)||p))] };
+}
+schema.pre('save', function() {
+  if (this.feedIndex?.version !== revision() || this.isModified('position') || this.isModified('text')) {
+    this.feedIndex = indexFields(this);
+  }
+});
 export const HotPost = mongoose.model('HotPost', schema);
+
+let indexing;
+export function ensureFeedIndex() {
+  if (!indexing) indexing = indexMissing().finally(()=>{ indexing=undefined; });
+  return indexing;
+}
+async function indexMissing() {
+  // Also cover older import scripts that write directly via bulkWrite.
+  const missing = { 'feedIndex.version': { $ne: revision() } };
+  let count=0;
+  while (true) {
+    const rows=await HotPost.find(missing,'text position author profile fromExtraSearch phones __v')
+      .limit(250).lean();
+    if (!rows.length) return count;
+    const result=await HotPost.collection.bulkWrite(rows.map(post=>({updateOne:{
+      filter:{ _id:post._id, __v:post.__v ?? null, ...missing },
+      update:{ $set:{feedIndex:indexFields(post)} },
+    }})), {ordered:false});
+    count+=result.modifiedCount;
+  }
+}
 
 // Each LinkedIn activity has one stable ID, even if multiple searches returned it.
 export function fromLinkedIn(item) {
@@ -83,7 +124,7 @@ export async function importFeed(items, end = null) {
   // Replays never change an edited title, contact or assignment.
   const result = await HotPost.bulkWrite(posts.map(post => ({ updateOne: {
     filter: { activity: post.activity },
-    update: { $setOnInsert: { ...post, createdAt: new Date(), updatedAt: new Date(), __v: 0 } },
+    update: { $setOnInsert: { ...post, feedIndex:indexFields(post), createdAt: new Date(), updatedAt: new Date(), __v: 0 } },
     upsert: true, timestamps: false,
   } })));
   return { unique: posts.length, inserted: result.upsertedCount };

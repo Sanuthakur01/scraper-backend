@@ -57,7 +57,14 @@ export function attachHotFeed(server, app) {
     try {
       const latest=await Promise.all([HotPost,Lookup].map(m=>m.findOne({},'updatedAt').sort({updatedAt:-1}).lean()));
       const next=latest.map(r=>r?.updatedAt?.getTime()).join('/');
-      if (stamp!==next) broadcast({type:'refresh'});
+      // A newly connected tab is already loading its first page. The initial
+      // timestamp is a baseline unless something changed during that load.
+      if (stamp!==next) {
+        const changed=Math.max(...latest.map(r=>r?.updatedAt?.getTime()??0));
+        for (const ws of wss.clients) if (ws.person && (stamp || changed>=ws.since)) {
+          send(ws,{type:'refresh'});
+        }
+      }
       stamp=next;
     } catch { /* HTTP refresh also runs when the socket is unavailable. */ }
     finally {checking=false;}

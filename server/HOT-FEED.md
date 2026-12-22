@@ -4,7 +4,7 @@ The dashboard tab at `/hot-feed` uses the `hot-feed` permission for posts, stude
 
 ## Filter LinkedIn posts
 
-Hot Feed uses the dashboard's Filtered, Non-filtered and All switch. The API derives course matches, cities, experience and the exclusion reason when it reads a post or returns an edit. Existing posts need no migration. Editing a position can change its course immediately.
+Hot Feed uses the dashboard's Filtered, Non-filtered and All switch. The server stores derived course, location, experience, salary and exclusion fields on each post. Editing a position updates its classification immediately. Increment the revision in `src/hotFeed.js` when changing these classification rules. On startup the server indexes existing posts in batches without changing edit versions or activity timestamps. Run `node server/scripts/index-hot-feed.js` from the repository root to prepare these fields before deployment.
 
 Filtered allows missing or unconfirmed pay. It excludes offers with a stated minimum or cap below ₹6 LPA and internship-related posts, including mixed hiring announcements. The filter annualizes explicit monthly rupee amounts. For Data Science, the stated experience must fall entirely within 1–3.5 years inclusive. Missing experience and open-ended requirements such as `2+ years` go to Non-filtered.
 
@@ -35,6 +35,8 @@ node server/scripts/import-hot-feed.js --save posts.json more-posts.json
 For the 24 hours ending at an exact instant, add `--end 2026-12-18T05:59:28.867Z` (replace the timestamp). Without it, all posts in the supplied files are read. The importer checks the LinkedIn activity timestamp against postedAt. It rejects malformed inputs before writing. Re-importing the same activity preserves existing data. This command does not start paid post searches.
 
 ## Run the feed
+
+The server and dashboard share a paginated API. A feed request returns the first 50 matches in descending publication time and ID order. Scrolling requests the next 50 using the returned cursor. Counts cover the full matching set. CSV downloads fetch every matching page in batches of 500 without the unused post body. The authenticated `POST /api/hot-feed/refresh` endpoint accepts the versions already displayed and returns the current order and changed posts. It makes no edits.
 
 Install backend dependencies from the root lockfile and deploy the server and client together. Use the normal server entry point. Allow WebSocket upgrades at `/api/hot-feed/live` on the API host. WebSocket selection indicators are shared within a server process. Multiple replicas need a shared presence broker for cross-replica indicators. Live rows use MongoDB timestamps to detect external imports. If WebSockets disconnect, browsers retry and load changes using HTTP every 15 seconds.
 

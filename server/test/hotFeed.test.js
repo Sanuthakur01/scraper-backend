@@ -6,7 +6,7 @@ import { attachHotFeed } from '../src/hotSocket.js';
 import { connectDb, disconnectDb } from '../src/db.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
-import { HotPost, fromLinkedIn, importFeed } from '../src/hotFeed.js';
+import { HotPost, fromLinkedIn, importFeed, ensureFeedIndex } from '../src/hotFeed.js';
 import { requestPhone, Lookup } from '../src/hotApollo.js';
 
 let mongo, server, base, app;
@@ -248,4 +248,78 @@ test('non-filtered rows stay visible and assignable, and title edits can change 
   assert.equal(changed.leftOutBy,'internship');
   const restored=await (await put(changed,{action:'title',title:filtered.position})).json();
   assert.equal(restored.leftOutBy,null);
+});
+
+const page=async params=>{
+  const res=await fetch(base+'?'+new URLSearchParams(params),{headers:{authorization:'ADMIN'}});
+  assert.equal(res.status,200);
+  return res.json();
+};
+
+test('derived field backfill is idempotent and preserves dates, versions and edits',async()=>{
+  const original=await HotPost.findOne().lean();
+  await HotPost.collection.updateOne({_id:original._id},{$unset:{feedIndex:1}});
+  assert.equal(await ensureFeedIndex(),1);
+  assert.equal(await ensureFeedIndex(),0);
+  assert.deepEqual(await HotPost.findById(original._id).lean(),original);
+});
+
+test('contact status counts and literal searches include Apollo and active assignments',async()=>{
+  const all=await page({view:'all'});
+  assert.equal(all.counts['Apollo phones'],all.posts.filter(p=>p.contacts.some(c=>c.source==='Apollo')).length);
+  assert.equal(all.counts['Awaiting feedback'],all.posts.filter(p=>!p.closed&&p.contacts.some(c=>c.outcomes.some(a=>!a.status))).length);
+  assert.equal(all.counts['To assign'],all.posts.filter(p=>!p.closed&&p.contacts.some(c=>!c.outcomes.length)).length);
+  assert.equal((await page({search:'nonfiltered@staff.test Student One'})).total,1);
+  assert.equal((await page({search:'+12025550142 Apollo'})).total,1);
+  assert.equal((await page({search:'[.*'})).total,0);
+});
+
+test('50-row cursor pages handle ties and inserts, filter globally and retain an outside editor',async()=>{
+  const time=Date.now()-10000;
+  const data=Array.from({length:106},(_,i)=>({...item(time,'Hiring Data Analyst\nLocation: Pune\npagetest\nExperience: 2 years'),
+    postUrn:'urn:li:activity:'+String((BigInt(time)<<22n)+BigInt(i))}));
+  await importFeed(data);
+  const query={view:'filtered',course:'data-analyst',city:'Pune',exp:'2',hours:'1',search:'pagetest',filter:'No contact'};
+  const first=await page(query);
+  assert.equal(first.posts.length,50);
+  assert.equal(first.total,106);
+  assert.equal(first.counts['All posts'],106);
+  assert.ok(first.courseCounts['data-analyst']>=106);
+  assert.ok(first.cities.includes('Pune'));
+  await importFeed([item(time+1,'Hiring Data Analyst\nLocation: Pune\npagetest\nExperience: 2 years')]);
+  const next=await page({...query,after:first.cursor});
+  const last=await page({...query,after:next.cursor});
+  assert.equal(last.posts.length,6);
+  assert.equal(last.cursor,null);
+  const rows=[...first.posts,...next.posts,...last.posts];
+  assert.equal(new Set(rows.map(p=>p.id)).size,106);
+  const refresh=async(known)=> {
+    const res=await fetch(base+'/refresh?'+new URLSearchParams(query),{
+      method:'POST',headers:{authorization:'ADMIN','Content-Type':'application/json'},
+      body:JSON.stringify({known:known.map(p=>p.stamp)}),
+    });
+    assert.equal(res.status,200);
+    return res.json();
+  };
+  const updated=await refresh(rows);
+  assert.equal(updated.order.length,107);
+  assert.equal(updated.posts.length,1);
+  assert.deepEqual(updated.order.slice(1),rows.map(p=>p.id));
+  const known=[...updated.posts,...rows];
+  assert.deepEqual((await refresh(known)).posts,[]);
+  assert.equal((await put(rows[0],{action:'note',text:'Check follow-up'})).status,200);
+  const changed=await refresh(known);
+  assert.equal(changed.posts.length,1);
+  assert.equal(changed.posts[0].notes.at(-1).text,'Check follow-up');
+  const csv=await page({...query,export:'1'});
+  assert.equal(csv.posts.length,107);
+  assert.equal(csv.posts[0].text,undefined);
+  assert.deepEqual(csv.posts.map(p=>p.id),updated.order);
+  const pinned=await page({...query,filter:'Hottest',pin:rows[0].id});
+  assert.equal(pinned.total,0);
+  assert.equal(pinned.pinned.id,rows[0].id);
+  assert.equal((await page({...query,view:'nonfiltered'})).total,0);
+  for(const q of ['after=bad','view=invalid','filter=unknown','course=bad']){
+    assert.equal((await fetch(base+'?'+q,{headers:{authorization:'ADMIN'}})).status,400);
+  }
 });

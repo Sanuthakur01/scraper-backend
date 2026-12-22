@@ -4,6 +4,7 @@ import { createApp } from './app.js';
 import { createLmsStore } from './lmsInterviews.js';
 import { ContactOutcome } from './models.js';
 import { attachHotFeed } from './hotSocket.js';
+import { ensureFeedIndex } from './hotFeed.js';
 import { startApolloExpiry } from './hotApollo.js';
 
 await connectDb();
@@ -19,4 +20,5 @@ const server = app.listen(config.port, () => {
   console.log(lms ? 'Interviews: from the LMS database (all_interviews).' : 'Interviews: from the interview sheet (LMS_MONGO_URI not set).');
 });
 attachHotFeed(server, app);
+ensureFeedIndex().catch(err=>console.error('Hot Feed indexing failed',err.message));
 startApolloExpiry();

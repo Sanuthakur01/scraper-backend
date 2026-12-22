@@ -2,6 +2,7 @@ import express from 'express';
 import { requirePermission } from '../auth.js';
 import { HotPost } from '../hotFeed.js';
 import { hotFeedFilters } from '../hotFeedFilters.js';
+import { hotFeedPage } from '../hotFeedPage.js';
 import { config } from '../config.js';
 import { Lookup, apolloReady, requestPhone } from '../hotApollo.js';
 import { contactKey, parseOutcomeInput } from '../outcomes.js';
@@ -49,21 +50,31 @@ function view(post, lookups) {
       if (c.lookup==='failed') c.retryAt = found.updatedAt;
     }
   }
+  const {version,phoneKeys,filtered,...fields}=post.feedIndex || hotFeedFilters(post);
   return { id:String(_id), version:__v, url:'https://www.linkedin.com/feed/update/urn:li:activity:'+activity+'/',
     postedAt, author, headline, profile, position, text, review, contacts, notes, closed, changedBy, hottest:phones.length>0,
-    ...hotFeedFilters(post), archived: post.assignments.filter(a=>a.endedAt) };
+    ...fields, archived: post.assignments.filter(a=>a.endedAt) };
 }
 
 async function phoneLookups(posts) {
   const emails = posts.filter(p=>!p.phones.length).flatMap(p=>p.emails);
+  if (!emails.length) return new Map();
   const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt').lean();
   return new Map(rows.map(r=>[r._id,r]));
 }
 
-router.get('/', async (req,res)=>{
-  const posts = await HotPost.find().sort({postedAt:-1,_id:-1}).lean();
-  const lookups = await phoneLookups(posts);
-  res.set('Cache-Control','private, no-cache').json({posts:posts.map(p=>view(p,lookups)), apollo:apolloReady(), experience:config.experience});
+async function sendPage(req,res,known=null) {
+  const {posts,pinned,meta,stamps} = await hotFeedPage(req.query,known);
+  const lookups = await phoneLookups(pinned ? [...posts,pinned] : posts);
+  res.set('Cache-Control','private, no-cache').json({...meta,posts:posts.map(p=>({
+    ...view(p,lookups), stamp:stamps.get(String(p._id)),
+  })),
+    pinned:pinned ? view(pinned,lookups) : null, apollo:apolloReady(), experience:config.experience});
+}
+router.get('/', (req,res)=>sendPage(req,res));
+router.post('/refresh',express.json({limit:'2mb'}),(req,res)=>{
+  if (!Array.isArray(req.body?.known)) return res.sendStatus(400);
+  return sendPage(req,res,req.body.known);
 });
 
 router.post('/:id/apollo',express.json({limit:'2kb'}), async (req,res)=>{
