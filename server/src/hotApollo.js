@@ -7,6 +7,8 @@ import { config } from './config.js';
 const lookupSchema = new mongoose.Schema({
   _id: String, state: String, digest: { type: String, index: true },
   phones: [String], expires: Date,
+  requestedBy: { userId:String, name:String, email:String },
+  requestedAt: Date, requestedFrom: mongoose.Schema.Types.ObjectId, extractedAt: Date,
 }, { timestamps: true });
 export const Lookup = mongoose.model('HotPhoneLookup', lookupSchema);
 const hash = token => createHash('sha256').update(token).digest('hex');
@@ -29,17 +31,21 @@ apolloHook.post('/hot-feed/apollo/:token', express.json({limit:'128kb'}), async 
     .map(n => n.sanitized_number).filter(n => typeof n === 'string' && /^\+[1-9]\d{7,14}$/.test(n)))];
   const failed = ['failed','error'].includes(who.status) || ['failed','error'].includes(req.body.status);
   const result = await Lookup.updateOne(filter, {
-    $set: { state: failed ? 'failed' : phones.length ? 'found' : 'missing', phones: failed ? [] : phones },
+    $set: { state: failed ? 'failed' : phones.length ? 'found' : 'missing', phones: failed ? [] : phones,
+      extractedAt: !failed && phones.length ? new Date() : null },
     $unset: { digest: 1 },
   });
   return res.sendStatus(result.matchedCount ? 200 : 404);
 });
 
-export async function requestPhone(email, request = fetch, retryAt) {
+export async function requestPhone(email, request = fetch, retryAt, person, postId) {
   email = email.trim().toLowerCase();
   const token = randomBytes(32).toString('hex');
   const digest = hash(token);
-  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000) };
+  // Only the winning claim gets credit. A retry replaces a failed attempt's requester.
+  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000),
+    requestedAt:new Date(), requestedFrom:postId ?? null,
+    requestedBy:person ? { userId:person.userId, name:person.name, email:person.email?.trim().toLowerCase() } : null };
   if (retryAt) {
     // Claim this specific failure once, even if two staff retry at the same time.
     const result = await Lookup.updateOne({ _id: email, state: 'failed', updatedAt: retryAt }, { $set: pending });

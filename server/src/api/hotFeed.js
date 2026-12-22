@@ -3,6 +3,7 @@ import { requirePermission } from '../auth.js';
 import { HotPost } from '../hotFeed.js';
 import { hotFeedFilters } from '../hotFeedFilters.js';
 import { hotFeedPage } from '../hotFeedPage.js';
+import { priorAssignments } from '../hotFeedAssignments.js';
 import { config } from '../config.js';
 import { Lookup, apolloReady, requestPhone } from '../hotApollo.js';
 import { contactKey, parseOutcomeInput } from '../outcomes.js';
@@ -24,24 +25,36 @@ router.get('/student-suggestions', async (req,res)=>{
 });
 
 const actor = ({name,email}) => ({name,email});
-function view(post, lookups) {
+function view(post, lookups, history, range) {
   const { _id, __v, activity, postedAt, author, headline, profile, position, text, review, emails, phones, notes, closed, changedBy } = post;
   const contacts = [];
-  function contact(field, value, source, email) {
+  function contact(field, value, source, email, extraction) {
     const key = contactKey(field,value);
-    if (contacts.some(c=>c.field===field && c.key===key)) return;
+    const existing = contacts.find(c=>c.field===field && c.key===key);
+    if (existing) {
+      if (extraction) existing.extractions.push(extraction);
+      return;
+    }
     const outcomes = post.assignments.filter(a=>a.field===field && a.key===key && !a.endedAt).map(a=>{
       const last = a.history.at(-1);
       return { student:a.student, assignedBy:a.assignedBy, assignedAt:a.assignedAt, status:last?.status ?? '',
         note:last?.note ?? '', updatedBy:last?.by ?? a.assignedBy, updatedAt:last?.at ?? a.assignedAt, history:a.history };
     });
-    contacts.push({field,value,key,source,email,outcomes});
+    contacts.push({field,value,key,source,email,outcomes,extractions:extraction ? [extraction] : undefined,
+      previousAssignments:history?.get(field+':'+key)});
   }
   for (const phone of phones) contact('phone',phone,'LinkedIn');
   const hasPhone = phones.length > 0 || emails.some(email=>lookups.get(email)?.state==='found');
   for (const email of emails) {
     const found = lookups.get(email);
-    if (!phones.length && found?.state==='found') for (const number of found.phones) contact('phone',number,'Apollo',email);
+    if (!phones.length && found?.state==='found') {
+      const at = found.extractedAt ?? found.updatedAt;
+      if (!range || (at>=range.start && at<range.end)) {
+        const extraction = { email, at, estimated:!found.extractedAt,
+          by:found.requestedBy?.email ? actor(found.requestedBy) : null };
+        for (const number of found.phones) contact('phone',number,'Apollo',email,extraction);
+      }
+    }
     contact('email',email,'LinkedIn');
     if (!hasPhone) {
       const c = contacts.at(-1);
@@ -59,17 +72,26 @@ function view(post, lookups) {
 async function phoneLookups(posts) {
   const emails = posts.filter(p=>!p.phones.length).flatMap(p=>p.emails);
   if (!emails.length) return new Map();
-  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt').lean();
+  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt requestedBy extractedAt').lean();
   return new Map(rows.map(r=>[r._id,r]));
 }
 
+async function historyForPost(post, lookups) {
+  const apollo = post.emails.flatMap(email=>{
+    const lookup = lookups.get(email);
+    return lookup?.state==='found' ? lookup.phones : [];
+  });
+  const histories = await priorAssignments([{_id:post._id,postedAt:post.postedAt,phones:post.phones,emails:post.emails,apollo}]);
+  return histories.get(String(post._id));
+}
+
 async function sendPage(req,res,known=null) {
-  const {posts,pinned,meta,stamps} = await hotFeedPage(req.query,known);
+  const {posts,pinned,meta,stamps,histories,range} = await hotFeedPage(req.query,known);
   const lookups = await phoneLookups(pinned ? [...posts,pinned] : posts);
   res.set('Cache-Control','private, no-cache').json({...meta,posts:posts.map(p=>({
-    ...view(p,lookups), stamp:stamps.get(String(p._id)),
+    ...view(p,lookups,histories.get(String(p._id)),range), stamp:stamps.get(String(p._id)),
   })),
-    pinned:pinned ? view(pinned,lookups) : null, apollo:apolloReady(), experience:config.experience});
+    pinned:pinned ? view(pinned,lookups,await historyForPost(pinned,lookups),range) : null, apollo:apolloReady(), experience:config.experience});
 }
 router.get('/', (req,res)=>sendPage(req,res));
 router.post('/refresh',express.json({limit:'2mb'}),(req,res)=>{
@@ -93,7 +115,7 @@ router.post('/:id/apollo',express.json({limit:'2kb'}), async (req,res)=>{
   if (previous?.state==='failed' && req.body.retryAt!==previous.updatedAt.toISOString()) {
     return res.status(409).json({error:'The lookup failed. Check the latest result before retrying.'});
   }
-  await requestPhone(email,req.app.locals.apolloFetch,previous?.updatedAt);
+  await requestPhone(email,req.app.locals.apolloFetch,previous?.updatedAt,req.person,post._id);
   const result = await Lookup.findById(email,'state').lean();
   res.status(result.state==='pending'?202:200).json({state:result.state});
 });
@@ -151,8 +173,9 @@ router.put('/:id',express.json({limit:'8kb'}), async (req,res)=>{
     }
   } else return fail('Unknown action.');
   post.changedBy = by;
+  const history = await historyForPost(post,lookups);
   try { await post.save(); } catch (err) { if (err.name==='VersionError') return conflict(); throw err; }
-  const result = view(post.toObject(),lookups);
+  const result = view(post.toObject(),lookups,history);
   req.app.locals.feedChanged?.(result);
   res.json(result);
 });

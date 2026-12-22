@@ -24,6 +24,7 @@ schema.index({ 'feedIndex.filtered':1, postedAt:-1, _id:-1 });
 schema.index({ 'feedIndex.version':1 });
 schema.index({ updatedAt: -1 });
 schema.index({ 'assignments.assignedAt': -1 });
+schema.index({ 'assignments.key': 1, postedAt: 1 });
 
 // Bump the revision when the classification rules change. Only derived fields
 // are cached. Assignment, feedback and Apollo status are always read live.

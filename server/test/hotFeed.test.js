@@ -8,6 +8,7 @@ import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
 import { HotPost, fromLinkedIn, importFeed, ensureFeedIndex } from '../src/hotFeed.js';
 import { requestPhone, Lookup } from '../src/hotApollo.js';
+import { apolloRange } from '../src/hotFeedPage.js';
 
 let mongo, server, base, app;
 const item = (time, text) => ({
@@ -201,6 +202,13 @@ test('Apollo requires an email on a phone-free post, shares a single lookup, and
   assert.equal(linked.contacts[0].source,'Apollo');
   assert.equal(updated.contacts[0].email,email);
   assert.equal(updated.contacts[0].value,'+12025550177');
+  const saved=await Lookup.findById(email).lean();
+  assert.equal(saved.requestedBy.userId,'u');
+  assert.ok([other.id,post.id].includes(String(saved.requestedFrom)));
+  assert.ok(saved.extractedAt>=saved.requestedAt);
+  assert.deepEqual(updated.contacts[0].extractions,[{email,at:saved.extractedAt.toISOString(),estimated:false,
+    by:{name:'Staff',email:'staff@test.test'}}]);
+  assert.deepEqual(linked.contacts[0].extractions,updated.contacts[0].extractions);
   assert.equal(updated.contacts.length,3);
   assert.equal(updated.contacts.some(c=>c.lookup),false);
   assert.equal(updated.hottest,false);
@@ -322,4 +330,134 @@ test('50-row cursor pages handle ties and inserts, filter globally and retain an
   for(const q of ['after=bad','view=invalid','filter=unknown','course=bad']){
     assert.equal((await fetch(base+'?'+q,{headers:{authorization:'ADMIN'}})).status,400);
   }
+});
+
+test('repeated contacts show earlier handoffs across views, even after removal, without duplicating outcomes',async()=>{
+  const t=1700200000000;
+  await importFeed([
+    item(t,'Hiring Data Analyst\nOldSource\nPhone: +91 98765 41032\nReach@STAFF.test'),
+    item(t+1000,'Hiring Data Analyst\nLocation: Pune\nRepeatTarget\nPhone: 9876541032\nreach@staff.test\nfresh@staff.test'),
+    item(t+2000,'Hiring Data Analyst\nLocation: Pune\nRepeatTarget\nother@staff.test'),
+  ]);
+  const [source]=(await page({view:'nonfiltered',search:'OldSource'})).posts;
+  const params={view:'filtered',search:'RepeatTarget'};
+  const before=await page(params);
+  assert.equal(before.posts.length,2);
+  assert.ok(before.posts.every(p=>p.contacts.every(c=>!c.previousAssignments)));
+  const phone={action:'outcome',field:'phone',value:'+91 98765 41032',student:'Student A'};
+  const first=await (await put(source,{...phone,add:true})).json();
+  const assignedAt=first.contacts[0].outcomes[0].assignedAt;
+  const removed=await (await put(first,{...phone,remove:true})).json();
+  const again=await (await put(removed,{...phone,add:true,student:'Student B'})).json();
+  const saved=await (await put(again,{action:'outcome',field:'email',value:'REACH@staff.test',student:'Student C',add:true})).json();
+  assert.ok(saved.contacts.every(c=>!c.previousAssignments));
+  assert.equal((await put(saved,{action:'close'})).status,200);
+
+  const refresh=await fetch(base+'/refresh?'+new URLSearchParams(params),{
+    method:'POST',headers:{authorization:'ADMIN','Content-Type':'application/json'},
+    body:JSON.stringify({known:before.posts.map(p=>p.stamp)}),
+  });
+  const delta=await refresh.json();
+  assert.deepEqual(delta.counts,before.counts);
+  assert.equal(delta.posts.length,1);
+  const [repeat]=delta.posts;
+  assert.equal(repeat.id,before.posts[1].id);
+  assert.ok(repeat.contacts.every(c=>!c.outcomes.length));
+  const history=repeat.contacts[0].previousAssignments;
+  assert.deepEqual(history,[
+    {student:'Student B',assignedAt:again.contacts[0].outcomes[0].assignedAt},
+    {student:'Student A',assignedAt},
+  ]);
+  assert.deepEqual(repeat.contacts.find(c=>c.key==='reach@staff.test').previousAssignments,
+    [{student:'Student C',assignedAt:saved.contacts[1].outcomes[0].assignedAt}]);
+  assert.equal(repeat.contacts.find(c=>c.key==='fresh@staff.test').previousAssignments,undefined);
+  const edited=await (await put(repeat,{action:'note',text:'Review contact'})).json();
+  assert.deepEqual(edited.contacts,repeat.contacts);
+  const outside=await page({view:'nonfiltered',search:'OldSource',pin:repeat.id});
+  assert.deepEqual(outside.pinned.contacts,repeat.contacts);
+  assert.ok(outside.posts[0].contacts.every(c=>!c.previousAssignments));
+
+  await Lookup.create({_id:'other@staff.test',state:'found',phones:['+919876541032']});
+  const [apollo]=(await page(params)).posts;
+  assert.equal(apollo.contacts[0].source,'Apollo');
+  assert.deepEqual(apollo.contacts[0].previousAssignments,history);
+  assert.equal(apollo.contacts[1].previousAssignments,undefined);
+});
+
+test('Apollo periods follow IST midnight, Monday and inclusive custom dates',()=>{
+  const now=Date.parse('2026-12-20T18:30:00Z'); // Monday in India
+  const today=apolloRange({apolloPeriod:'today'},now);
+  assert.equal(+today.start,now);
+  assert.equal(+apolloRange({apolloPeriod:'yesterday'},now).end,now);
+  assert.deepEqual(apolloRange({apolloPeriod:'week'},now),today);
+  assert.equal(+apolloRange({apolloPeriod:'week'},now-1).start,now-7*86400000);
+  assert.deepEqual(apolloRange({apolloPeriod:'custom',from:'2026-12-21',to:'2026-12-21'}),today);
+  for (const from of ['2026-02-30','2026-12-22','bad']) {
+    assert.throws(()=>apolloRange({apolloPeriod:'custom',from,to:'2026-12-21'}),{status:400});
+  }
+});
+
+test('only the winning retry receives credit and callbacks cannot replace that user',async()=>{
+  const email='retry@request.test';
+  const first={name:'First',email:'first@staff.test',userId:'first'};
+  const retry={name:'Retry',email:'Retry@staff.test',userId:'retry'};
+  let hook;
+  const accept=async(url,options)=>{
+    hook=new URL(JSON.parse(options.body).webhook_url).pathname;
+    return Response.json({person:{}});
+  };
+  await requestPhone(email,async()=>new Response(null,{status:429}),null,first);
+  const failed=await Lookup.findById(email).lean();
+  assert.equal(failed.state,'failed');
+  await requestPhone(email,accept,failed.updatedAt,retry);
+  await requestPhone(email,accept,failed.updatedAt,first);
+  const response=await fetch(new URL(hook,base),{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({requestedBy:first,people:[{email,phone_numbers:[
+      {type_cd:'mobile',status_cd:'valid_number',sanitized_number:'+919855553012'},
+    ]}]})});
+  assert.equal(response.status,200);
+  const result=await Lookup.findById(email).lean();
+  assert.equal(result.state,'found');
+  assert.equal(result.requestedBy.userId,retry.userId);
+  assert.equal(result.requestedBy.email,'retry@staff.test');
+});
+
+test('Apollo report counts distinct phones by requester over all pages and filters by extraction date',async()=>{
+  const t=1700300000000;
+  const post=(i,emails)=>item(t+i,'Hiring Data Analyst\nLocation: Pune\nApolloAudit\n'+emails);
+  await importFeed([...Array.from({length:51},(_,i)=>post(i,'shared@audit.test')),
+    post(51,'shared@audit.test late@audit.test other@audit.test'),post(52,'old@audit.test'),
+    post(53,'empty@audit.test'),post(54,'shared@audit.test\nPhone: 8765432109')]);
+  const a={name:'Staff A',email:'a@staff.test'};
+  const b={name:'Staff B',email:'b@staff.test'};
+  const first='+919876541200', second='+919876541201',third='+919876541202';
+  const start=new Date('2026-12-20T18:30:00Z'), next=new Date('2026-12-21T18:30:00Z');
+  await Lookup.create([
+    {_id:'shared@audit.test',state:'found',requestedBy:a,phones:[first,second],extractedAt:start},
+    {_id:'other@audit.test',state:'found',requestedBy:b,phones:[first],extractedAt:new Date(+next-1)},
+    {_id:'late@audit.test',state:'found',requestedBy:a,phones:[third],extractedAt:next},
+    {_id:'empty@audit.test',state:'missing',requestedBy:a,phones:[]},
+  ]);
+  await Lookup.collection.insertOne({_id:'old@audit.test',state:'found',phones:[third],updatedAt:start});
+  const q={filter:'Apollo phones',view:'filtered',search:'ApolloAudit',apolloPeriod:'custom',from:'2026-12-21',to:'2026-12-21'};
+  const result=await page(q);
+  assert.equal(result.posts.length,50);
+  assert.equal(result.total,53);
+  assert.equal(result.counts['Apollo phones'],53);
+  assert.equal(result.apolloSummary.unique,3);
+  assert.deepEqual(result.apolloSummary.users.map(u=>[u.email,u.count]),[[a.email,2],['',1],[b.email,1]]);
+  const legacy=result.posts[0].contacts[0].extractions[0];
+  assert.equal(legacy.estimated,true);
+  assert.equal(legacy.by,null);
+  const mixed=result.posts[1].contacts.filter(c=>c.source==='Apollo');
+  assert.equal(mixed.length,2);
+  assert.deepEqual(mixed.find(c=>c.value===first).extractions.map(e=>e.by.email).sort(),[a.email,b.email]);
+  assert.equal((await page({...q,after:result.cursor})).posts.length,3);
+  const later=await page({...q,from:'2026-12-22',to:'2026-12-22'});
+  assert.equal(later.total,1);
+  assert.deepEqual(later.apolloSummary.users,[{...a,count:1}]);
+  assert.deepEqual(later.posts[0].contacts.filter(c=>c.source==='Apollo').map(c=>c.value),[third]);
+  assert.equal((await page({...q,export:'1'})).posts.length,53);
+  assert.equal((await page({...q,view:'nonfiltered'})).apolloSummary.unique,0);
+  assert.equal((await page({...q,to:'2026-12-22'})).apolloSummary.users[0].count,3);
 });
