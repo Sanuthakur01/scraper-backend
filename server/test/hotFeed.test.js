@@ -7,7 +7,7 @@ import { connectDb, disconnectDb } from '../src/db.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
 import { HotPost, fromLinkedIn, importFeed, ensureFeedIndex } from '../src/hotFeed.js';
-import { requestPhone, Lookup } from '../src/hotApollo.js';
+import { requestPhone, Lookup, checkApolloLookups } from '../src/hotApollo.js';
 import { apolloRange } from '../src/hotFeedPage.js';
 
 let mongo, server, base, app;
@@ -395,6 +395,124 @@ test('Apollo periods follow IST midnight, Monday and inclusive custom dates',()=
   for (const from of ['2026-02-30','2026-12-22','bad']) {
     assert.throws(()=>apolloRange({apolloPeriod:'custom',from,to:'2026-12-21'}),{status:400});
   }
+});
+
+test('Apollo immediately resolves skipped and failed enrichments without scheduling new requests',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;delete app.locals.apolloFetch;});
+  config.apolloKey='test-only-key';
+  for (const status of ['skipped','not_attempted','failed']) {
+    const email=status+'@nojob.test';
+    await importFeed([item(1700250000000+status.length,'Hiring Data Analyst\n'+email)]);
+    const [post]=(await page({search:email})).posts;
+    let calls=0;
+    app.locals.apolloFetch=async()=>{
+      calls++;
+      return Response.json({person:{},request_id_str:'734',phone_enrichment:{status}});
+    };
+    const failed=status==='failed';
+    const result=await lookup(post,email);
+    assert.equal((await result.json()).state,failed?'failed':'missing');
+    const contact=(await page({search:email})).posts[0].contacts[0];
+    assert.equal(contact.lookupReason,failed?undefined:'skipped');
+    assert.equal((await Lookup.findById(email)).nextPollAt,undefined);
+    await lookup(post,email);
+    assert.equal(calls,1);
+  }
+});
+
+test('Apollo polls a shared pending request once, respects retry hints and accepts only verified phone results',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;});
+  config.apolloKey='test-only-key';
+  const email='waiting@result.test';
+  await importFeed([item(1700250100000,'Hiring Data Analyst\n'+email)]);
+  const id='-8123456789101234567';
+  let hook,paid=0;
+  const start=async(url,opts)=>{
+    paid++;
+    hook=new URL(JSON.parse(opts.body).webhook_url).pathname;
+    return Response.json({person:{},request_id_str:id,phone_enrichment:{status:'pending',request_id:'123'}});
+  };
+  await Promise.all([requestPhone(email,start),requestPhone(email,start)]);
+  const original=await Lookup.findById(email).lean();
+  assert.equal(original.requestId,id);
+  assert.ok(original.nextPollAt-original.requestedAt>=10000);
+  const contact=(await page({search:email})).posts[0].contacts[0];
+  assert.equal(contact.lookupStartedAt,original.requestedAt.toISOString());
+  assert.equal(contact.lookup,'pending');
+  assert.ok(!JSON.stringify(contact).includes(id));
+  const due=()=>Lookup.updateOne({_id:email},{nextPollAt:new Date(0)},{timestamps:false});
+  await due();
+  const reads=[];
+  const pending=async(url,opts)=>{
+    reads.push([url,opts.method]);
+    return Response.json({error_details:{code:'WEBHOOK_RESULT.NOT_FOUND.RESULT_PENDING',
+      suggestions:[{retry_after_seconds:45}]}},{status:404});
+  };
+  const before=Date.now();
+  await Promise.all([checkApolloLookups(pending),checkApolloLookups(pending)]);
+  const waiting=await Lookup.findById(email).lean();
+  assert.ok(+waiting.nextPollAt>=before+45000);
+  assert.deepEqual(waiting.updatedAt,original.updatedAt);
+  await checkApolloLookups(pending);
+  assert.deepEqual(reads,[['https://api.apollo.io/api/v1/webhook_result/'+id,'GET']]);
+  await due();
+  await checkApolloLookups(async()=>Response.json({webhook_result:{people:[{email,phone_numbers:[
+    {type_cd:'mobile',sanitized_number:'+12025550173',status_cd:'valid_number'},
+    {type_cd:'corporate',sanitized_number:'+12025550174',status_cd:'valid_number'},
+  ]}]}}));
+  const done=await Lookup.findById(email).lean();
+  assert.equal(done.state,'found');
+  assert.deepEqual(done.phones,['+12025550173']);
+  assert.ok(done.extractedAt);
+  assert.equal(done.nextPollAt,undefined);
+  assert.equal(done.requestId,undefined);
+  const late=await fetch(new URL(hook,base),{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({status:'failed'})});
+  assert.equal(late.status,404);
+  assert.equal((await Lookup.findById(email)).state,'found');
+  assert.equal(paid,1);
+});
+
+test('Apollo webhook wins during polling, and unavailable status reads never initiate a paid retry',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;});
+  config.apolloKey='test-only-key';
+  let hook,paid=0;
+  const start=async(url,opts)=>{
+    hook=new URL(JSON.parse(opts.body).webhook_url).pathname;
+    return Response.json({person:{},request_id_str:String(++paid),phone_enrichment:{status:'pending'}});
+  };
+  const due=async email=>{
+    await requestPhone(email,start);
+    await Lookup.updateOne({_id:email},{nextPollAt:new Date(0)});
+  };
+  const email='race@result.test';
+  await due(email);
+  let callback;
+  await checkApolloLookups(async()=>{
+    callback=await fetch(new URL(hook,base),{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({people:[{email,phone_numbers:[
+        {type_cd:'work_direct',sanitized_number:'+12025550175',status_cd:'valid_number'},
+      ]}]})});
+    return Response.json({webhook_result:{status:'failed'}});
+  });
+  assert.equal(callback.status,200);
+  assert.equal((await Lookup.findById(email)).state,'found');
+  const denied='denied@result.test';
+  await due(denied);
+  await checkApolloLookups(async()=>new Response(null,{status:403}));
+  const pending=await Lookup.findById(denied);
+  assert.equal(pending.state,'pending');
+  assert.ok(pending.digest);
+  assert.equal(pending.nextPollAt,undefined);
+  await Lookup.updateOne({_id:denied},{expires:new Date(0)});
+  await checkApolloLookups(start);
+  const timedOut=await Lookup.findById(denied);
+  assert.equal(timedOut.state,'failed');
+  assert.equal(timedOut.reason,'timeout');
+  assert.equal(paid,2);
 });
 
 test('only the winning retry receives credit and callbacks cannot replace that user',async()=>{

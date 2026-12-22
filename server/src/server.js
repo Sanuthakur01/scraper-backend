@@ -5,7 +5,7 @@ import { createLmsStore } from './lmsInterviews.js';
 import { ContactOutcome } from './models.js';
 import { attachHotFeed } from './hotSocket.js';
 import { ensureFeedIndex } from './hotFeed.js';
-import { startApolloExpiry } from './hotApollo.js';
+import { startApolloWorker } from './hotApollo.js';
 
 await connectDb();
 // The follow-ups' unique index: one per number and student (it was one per number until 27 Oct 2026, when a
@@ -21,4 +21,4 @@ const server = app.listen(config.port, () => {
 });
 attachHotFeed(server, app);
 ensureFeedIndex().catch(err=>console.error('Hot Feed indexing failed',err.message));
-startApolloExpiry();
+startApolloWorker();

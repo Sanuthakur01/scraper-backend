@@ -9,7 +9,10 @@ const lookupSchema = new mongoose.Schema({
   phones: [String], expires: Date,
   requestedBy: { userId:String, name:String, email:String },
   requestedAt: Date, requestedFrom: mongoose.Schema.Types.ObjectId, extractedAt: Date,
+  requestId: String, nextPollAt: Date, reason: String,
 }, { timestamps: true });
+lookupSchema.index({ state:1, nextPollAt:1 });
+lookupSchema.index({ state:1, expires:1 });
 export const Lookup = mongoose.model('HotPhoneLookup', lookupSchema);
 const hash = token => createHash('sha256').update(token).digest('hex');
 export function apolloReady() {
@@ -18,24 +21,38 @@ export function apolloReady() {
   return url.protocol === 'https:' && url.origin === config.apolloOrigin;
 }
 
-export const apolloHook = express.Router();
-apolloHook.post('/hot-feed/apollo/:token', express.json({limit:'128kb'}), async (req, res) => {
-  const people = req.body?.people;
-  const missing = req.body?.missing_records === 1 && Array.isArray(people) && !people.length;
-  if (!missing && (!Array.isArray(people) || people.length !== 1 || !people[0])) return res.sendStatus(400);
-  const who = people[0] ?? {};
-  const filter = { digest: hash(req.params.token), state: 'pending', expires: { $gt: new Date() } };
-  if (who.email) filter._id = String(who.email).trim().toLowerCase();
+const clearPending = { digest:1, requestId:1, nextPollAt:1 };
+const isFailure = status => ['failed','error','failure'].includes(status);
+const isSkipped = status => ['skipped','not_attempted'].includes(status);
+
+// Both delivery paths race on the same pending attempt. A late callback or poll
+// cannot replace a completed result or a newer manual retry.
+async function finish(digest, state, phones=[], reason=null, email) {
+  const filter = {digest, state:'pending', expires:{$gt:new Date()}};
+  if (email) filter._id = String(email).trim().toLowerCase();
+  const result = await Lookup.updateOne(filter, {
+    $set:{state,phones,reason,extractedAt:state==='found' ? new Date() : null},
+    $unset:clearPending,
+  });
+  return result.matchedCount ? 200 : 404;
+}
+
+async function receiveResult(digest, body) {
+  const people = body?.people;
+  const who = people?.[0];
+  if (isFailure(body?.status) || isFailure(who?.status)) return finish(digest,'failed',[],null,who?.email);
+  if (isSkipped(body?.status) || isSkipped(who?.status)) return finish(digest,'missing',[],'skipped',who?.email);
+  if (body?.missing_records===1 && Array.isArray(people) && !people.length) return finish(digest,'missing');
+  if (!Array.isArray(people) || people.length!==1 || !who || typeof who!=='object') return 400;
   const phones = [...new Set((Array.isArray(who.phone_numbers) ? who.phone_numbers : [])
     .filter(n => ['mobile','work_direct'].includes(n?.type_cd) && n.status_cd === 'valid_number')
     .map(n => n.sanitized_number).filter(n => typeof n === 'string' && /^\+[1-9]\d{7,14}$/.test(n)))];
-  const failed = ['failed','error'].includes(who.status) || ['failed','error'].includes(req.body.status);
-  const result = await Lookup.updateOne(filter, {
-    $set: { state: failed ? 'failed' : phones.length ? 'found' : 'missing', phones: failed ? [] : phones,
-      extractedAt: !failed && phones.length ? new Date() : null },
-    $unset: { digest: 1 },
-  });
-  return res.sendStatus(result.matchedCount ? 200 : 404);
+  return finish(digest,phones.length?'found':'missing',phones,null,who.email);
+}
+
+export const apolloHook = express.Router();
+apolloHook.post('/hot-feed/apollo/:token', express.json({limit:'128kb'}), async (req, res) => {
+  res.sendStatus(await receiveResult(hash(req.params.token),req.body));
 });
 
 export async function requestPhone(email, request = fetch, retryAt, person, postId) {
@@ -43,7 +60,7 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
   const token = randomBytes(32).toString('hex');
   const digest = hash(token);
   // Only the winning claim gets credit. A retry replaces a failed attempt's requester.
-  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000),
+  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000), reason:null,
     requestedAt:new Date(), requestedFrom:postId ?? null,
     requestedBy:person ? { userId:person.userId, name:person.name, email:person.email?.trim().toLowerCase() } : null };
   if (retryAt) {
@@ -58,6 +75,7 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
       throw error;
     }
   }
+  let body;
   try {
     const response = await request('https://api.apollo.io/api/v1/people/match', {
       method: 'POST', headers: { 'x-api-key': config.apolloKey, 'Content-Type': 'application/json', 'Cache-Control':'no-cache' },
@@ -65,20 +83,80 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
         webhook_url: config.apolloOrigin + '/api/hot-feed/apollo/' + token }),
       signal: AbortSignal.timeout(15000),
     });
-    if (response.ok && (await response.json()).person) return;
-    await Lookup.updateOne({digest}, {state:response.ok ? 'missing' : 'failed', $unset:{digest:1}});
+    if (!response.ok) return finish(digest,'failed');
+    body = await response.json();
   } catch {
-    await Lookup.updateOne({digest}, {state:'failed', $unset:{digest:1}});
+    return finish(digest,'failed');
   }
+  const status = body?.phone_enrichment?.status;
+  if (isFailure(status) || isFailure(body?.status)) return finish(digest,'failed');
+  if (isSkipped(status)) return finish(digest,'missing',[],'skipped');
+  if (status!=='pending' && !body?.person) return finish(digest,'missing');
+  // Only the top-level string is safe. The numeric ID can lose precision.
+  const id = body?.request_id_str;
+  if (status==='pending' && typeof id==='string' && /^-?\d{1,19}$/.test(id)) {
+    await Lookup.updateOne({digest,state:'pending'},{$set:{requestId:id,nextPollAt:new Date(Date.now()+10000)}},
+      {timestamps:false});
+  }
+  // Older responses without a pollable ID can still arrive through the webhook.
 }
 
-// A timeout releases the manual retry button. Never initiate a paid lookup on a timer.
-export function startApolloExpiry() {
+const stopCodes = new Set([
+  'WEBHOOK_RESULT.NOT_FOUND.REQUEST_ID_UNKNOWN','WEBHOOK_RESULT.NOT_FOUND.REQUEST_ID_ROUNDED',
+  'WEBHOOK_RESULT.NOT_FOUND.REQUEST_ID_EXPIRED','WEBHOOK_RESULT.VALIDATION.REQUEST_ID_INVALID',
+]);
+
+async function pollResult(row, request) {
+  const {digest,requestId}=row;
+  const active={digest,requestId,state:'pending'};
+  // Claim this check across server replicas. Recover after a worker exits mid-request.
+  const claim=await Lookup.updateOne({...active,nextPollAt:row.nextPollAt},
+    {$set:{nextPollAt:new Date(Date.now()+30000)}},{timestamps:false});
+  if (!claim.matchedCount) return;
+  let response,body;
+  try {
+    response=await request('https://api.apollo.io/api/v1/webhook_result/'+requestId,{
+      method:'GET',headers:{'x-api-key':config.apolloKey,'Cache-Control':'no-cache'},
+      signal:AbortSignal.timeout(10000),
+    });
+    body=await response.json().catch(()=>null);
+  } catch { /* A failed status check leaves the original lookup active. */ }
+  if (response?.ok && body?.webhook_result) {
+    const code=await receiveResult(digest,body.webhook_result);
+    if (code===200) return;
+  }
+  const details=body?.error_details;
+  if (stopCodes.has(details?.code) || [401,403].includes(response?.status)) {
+    // A key may allow enrichment but not status reads. Preserve webhook delivery.
+    await Lookup.updateOne(active,{$unset:{nextPollAt:1}},{timestamps:false});
+    return;
+  }
+  const suggestion=details?.suggestions?.find(s=>s.retry_after_seconds>0);
+  const wait=Number(suggestion?.retry_after_seconds ?? response?.headers?.get('retry-after'));
+  const age=Date.now()-row.requestedAt.getTime();
+  const backoff=age<60000 ? 10 : age<300000 ? 30 : 120;
+  const seconds=Math.max(backoff, Number.isFinite(wait) ? wait : 0, response?.status===429 ? 60 : 0);
+  await Lookup.updateOne(active,{$set:{nextPollAt:new Date(Math.min(+row.expires,Date.now()+seconds*1000))}},
+    {timestamps:false});
+}
+
+// Status reads only. Only a staff action can start a credit-consuming enrichment.
+export async function checkApolloLookups(request=fetch) {
+  const now=new Date();
+  await Lookup.updateMany({state:'pending',expires:{$lte:now}},
+    {$set:{state:'failed',reason:'timeout'},$unset:clearPending});
+  if (!config.apolloKey) return;
+  const due=await Lookup.find({state:'pending',expires:{$gt:now},nextPollAt:{$lte:now},requestId:{$type:'string'}},
+    'digest requestId nextPollAt requestedAt expires').sort({nextPollAt:1}).limit(4).lean();
+  await Promise.all(due.map(row=>pollResult(row,request)));
+}
+
+export function startApolloWorker() {
   async function tick() {
     try {
-      await Lookup.updateMany({state:'pending', expires:{$lt:new Date()}}, {state:'failed',$unset:{digest:1}});
+      await checkApolloLookups();
     } catch { console.warn('Hot Feed lookup unavailable. Will check again.'); }
-    setTimeout(tick, 60000).unref();
+    setTimeout(tick, 5000).unref();
   }
   void tick();
 }
