@@ -9,6 +9,7 @@ import { config } from '../src/config.js';
 import { HotPost, fromLinkedIn, importFeed, ensureFeedIndex } from '../src/hotFeed.js';
 import { requestPhone, Lookup, checkApolloLookups } from '../src/hotApollo.js';
 import { apolloRange } from '../src/hotFeedPage.js';
+import { collectNaukriPosts, naukriCandidates } from '../src/collector/naukriHotFeed.js';
 
 let mongo, server, base, app;
 const item = (time, text) => ({
@@ -264,12 +265,110 @@ const page=async params=>{
   return res.json();
 };
 
+test('Naukri Hot Feed reads unique 24-hour pages, keeps published contacts only and preserves work',async t=>{
+  const end=Date.now();
+  const listing=(id,createdDate=end,title='Application Support Engineer')=>({
+    jobId:String(id),jdURL:'/job-listings-role-'+id+'?src=result&sid=tracking',createdDate,title,
+    companyName:'Fixture Labs',experienceText:'2-4 Yrs',placeholders:[{type:'location',label:'Pune'}],
+  });
+  const items=[listing(100001,end-86400000),listing(100002,end,'Data Engineer'),listing(100003),
+    listing(100004),listing(100005),listing(100006,end+1),listing(100007,end-86400001),
+    {...listing(100008),jdURL:'https://other.test/job-listings-role-100008'},listing(100009,null),
+    {...listing(100010),jdURL:'/job-listings-role-100011'},listing(100012,end,'Dentist')];
+  const rows=naukriCandidates([{status:'ok',items,extra:true},{status:'ok',items:[items[0]]}],new Date(end));
+  assert.equal(rows.length,5);
+  t.after(()=>HotPost.deleteMany({activity:{$in:rows.map(r=>r.activity)}}));
+  const details=new Map([
+    ['100001',{status:'ok',description:'<p>Recruiter: Jo Singh</p><p>Apply at HR@fixture.test or hr@fixture.test</p>'}],
+    ['100002',{status:'ok',description:'Call +91 88555 41987 or 8855541987'}],
+    ['100003',{status:'ok',description:'Job ID: 8745632101. Apply via the website.'}],
+    ['100004',{status:'gone'}],['100005',{status:'failed'}],
+  ]);
+  const run=async()=>collectNaukriPosts(rows,async jobs=>{
+    assert.ok(jobs.every(j=>j.url==='https://www.naukri.com/job-listings-role-'+j.id));
+    return details;
+  },{log:()=>{}});
+  assert.deepEqual(await run(),{candidates:5,existing:0,gone:1,failed:1,noContact:1,withPhone:1,emailOnly:1,inserted:2});
+  const q={source:'Naukri'};
+  const all=await page(q);
+  assert.equal(all.scoped,2);
+  assert.equal(all.counts.Hottest,1);
+  assert.equal(all.counts['No contact'],0);
+  assert.equal(all.courseCounts['data-engineering'],1);
+  const [phone]=(await page({...q,view:'nonfiltered',course:'data-engineering',export:'1'})).posts;
+  assert.equal(phone.hottest,true);
+  assert.equal(phone.contacts.length,1);
+  assert.equal(phone.contacts[0].source,'Naukri');
+  const [email]=(await page({...q,view:'filtered',filter:'Email only'})).posts;
+  assert.equal(email.source,'Naukri');
+  assert.equal(email.postedAt,new Date(end-86400000).toISOString());
+  assert.equal(email.hrName,'Jo Singh');
+  assert.equal(email.company,'Fixture Labs');
+  assert.equal(email.contacts.length,1);
+  assert.equal(email.contacts[0].value,'hr@fixture.test');
+  assert.ok(email.contacts[0].lookup);
+  assert.equal((await page({search:email.url})).total,1);
+  assert.equal((await page({source:'LinkedIn'})).total,(await page({})).total-2);
+  const assigned=await (await put(email,{action:'outcome',field:'email',value:email.contacts[0].value,student:'Student N',add:true})).json();
+  assert.equal(assigned.url,email.url);
+  assert.equal((await run()).existing,2);
+  await HotPost.collection.updateOne({activity:'Naukri:100001'},{$unset:{feedIndex:1}});
+  const saved=(await page({...q,view:'filtered'})).posts[0];
+  assert.equal(saved.contacts[0].outcomes[0].student,'Student N');
+  assert.equal(saved.company,email.company);
+  const today=new Date(Date.now()+330*60000).toISOString().slice(0,10);
+  const report=await (await fetch(base+'/report?from='+today,{headers:{authorization:'ADMIN'}})).json();
+  assert.equal(report.rows.find(r=>r.post==='Naukri:100001').url,email.url);
+});
+
 test('derived field backfill is idempotent and preserves dates, versions and edits',async()=>{
   const original=await HotPost.findOne().lean();
   await HotPost.collection.updateOne({_id:original._id},{$unset:{feedIndex:1}});
   assert.equal(await ensureFeedIndex(),1);
   assert.equal(await ensureFeedIndex(),0);
   assert.deepEqual(await HotPost.findById(original._id).lean(),original);
+});
+
+test('review notes and decisions persist across both views, reimports and index rebuilds',async t=>{
+  const examples=['Pune','Chennai',''].map((city,i)=>({
+    ...item(1700200900000+i,'Hiring Data Analyst\nReviewFixture'+i+(city?'\nLocation: '+city:'')),
+    authorLinkedinUrl:'https://www.linkedin.com/company/example',
+  }));
+  await importFeed(examples);
+  const query={search:'ReviewFixture'};
+  const pending=await page({...query,filter:'Needs review'});
+  const ids=pending.posts.map(p=>p.id);
+  t.after(()=>HotPost.deleteMany({_id:{$in:ids}}));
+  assert.equal(pending.total,3);
+  const [outside,reject,keep]=pending.posts;
+  assert.equal(outside.leftOutBy,'india-unconfirmed');
+  assert.equal(reject.leftOutBy,null);
+  const approve={action:'review',decision:'filtered'};
+  assert.equal((await put(keep,approve,'RESEARCH_TEAM')).status,403);
+  assert.equal((await put(keep,{...approve,decision:'all'})).status,400);
+  assert.equal((await put(keep,{...approve,text:'x'.repeat(1001)})).status,400);
+  const noted=await (await put(keep,{action:'note',text:'Confirmed with HR'})).json();
+  assert.equal(noted.review,true);
+  assert.equal((await put(keep,approve)).status,409);
+  const approved=await (await put(noted,approve)).json();
+  assert.equal(approved.leftOutBy,null);
+  assert.equal(approved.review,false);
+  assert.equal(approved.notes[0].text,'Confirmed with HR');
+  assert.equal((await put(approved,approve)).status,400);
+  const moved=await (await put(reject,{action:'review',decision:'nonfiltered',text:'  Role filled  '})).json();
+  assert.equal(moved.leftOutBy,'manual-review');
+  assert.equal(moved.notes.at(-1).by.email,'staff@test.test');
+  assert.match(moved.notes.at(-1).text,/Role filled$/);
+  assert.equal(moved.closed,false);
+  assert.equal((await put(outside,approve)).status,200);
+  await importFeed(examples);
+  await HotPost.collection.updateMany({text:/ReviewFixture/},{$unset:{feedIndex:1}});
+  assert.equal((await page({...query,filter:'Needs review'})).total,0);
+  assert.deepEqual((await page({...query,view:'filtered'})).posts.map(p=>p.id),[outside.id,keep.id]);
+  const nonfiltered=await page({...query,view:'nonfiltered',export:'1'});
+  assert.equal(nonfiltered.total,1);
+  assert.equal(nonfiltered.posts[0].id,reject.id);
+  assert.deepEqual(nonfiltered.posts[0].notes,moved.notes);
 });
 
 test('contact status counts and literal searches include Apollo and active assignments',async()=>{

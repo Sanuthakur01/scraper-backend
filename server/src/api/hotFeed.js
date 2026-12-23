@@ -1,6 +1,6 @@
 import express from 'express';
 import { requirePermission } from '../auth.js';
-import { HotPost } from '../hotFeed.js';
+import { HotPost, postUrl } from '../hotFeed.js';
 import { hotFeedFilters } from '../hotFeedFilters.js';
 import { hotFeedPage } from '../hotFeedPage.js';
 import { priorAssignments } from '../hotFeedAssignments.js';
@@ -26,7 +26,7 @@ router.get('/student-suggestions', async (req,res)=>{
 
 const actor = ({name,email}) => ({name,email});
 function view(post, lookups, history, range) {
-  const { _id, __v, activity, postedAt, author, headline, profile, position, text, review, emails, phones, notes, closed, changedBy } = post;
+  const { _id, __v, source='LinkedIn', postedAt, author, headline, profile, position, text, review, emails, phones, notes, closed, changedBy } = post;
   const contacts = [];
   function contact(field, value, source, email, extraction) {
     const key = contactKey(field,value);
@@ -43,7 +43,7 @@ function view(post, lookups, history, range) {
     contacts.push({field,value,key,source,email,outcomes,extractions:extraction ? [extraction] : undefined,
       previousAssignments:history?.get(field+':'+key)});
   }
-  for (const phone of phones) contact('phone',phone,'LinkedIn');
+  for (const phone of phones) contact('phone',phone,source);
   const hasPhone = phones.length > 0 || emails.some(email=>lookups.get(email)?.state==='found');
   for (const email of emails) {
     const found = lookups.get(email);
@@ -55,7 +55,7 @@ function view(post, lookups, history, range) {
         for (const number of found.phones) contact('phone',number,'Apollo',email,extraction);
       }
     }
-    contact('email',email,'LinkedIn');
+    contact('email',email,source);
     if (!hasPhone) {
       const c = contacts.at(-1);
       c.lookup = found?.state || 'ready';
@@ -66,7 +66,7 @@ function view(post, lookups, history, range) {
     }
   }
   const {version,phoneKeys,filtered,...fields}=post.feedIndex || hotFeedFilters(post);
-  return { id:String(_id), version:__v, url:'https://www.linkedin.com/feed/update/urn:li:activity:'+activity+'/',
+  return { id:String(_id), version:__v, source, url:postUrl(post),
     postedAt, author, headline, profile, position, text, review, contacts, notes, closed, changedBy, hottest:phones.length>0,
     ...fields, archived: post.assignments.filter(a=>a.endedAt) };
 }
@@ -142,6 +142,15 @@ router.put('/:id',express.json({limit:'8kb'}), async (req,res)=>{
     post.position = title;
     post.review = false;
     post.notes.push({text:'Confirmed position: '+title,by,at});
+  } else if (body.action === 'review') {
+    if (!post.review) return fail('This post no longer needs review.');
+    if (!['filtered','nonfiltered'].includes(body.decision)) return fail('Choose Filtered or Non-filtered.');
+    const text = body.text ?? '';
+    if (typeof text !== 'string' || text.length > 1000) return fail('Enter a note up to 1,000 characters.');
+    post.reviewDecision = body.decision;
+    post.review = false;
+    const decision = body.decision === 'filtered' ? 'Approved for Filtered' : 'Reviewed as Non-filtered';
+    post.notes.push({text:[decision,text.trim()].filter(Boolean).join(' · '),by,at});
   } else if (body.action === 'note') {
     const text = String(body.text??'').trim();
     if (!text || text.length>1000) return fail('Enter a note up to 1,000 characters.');

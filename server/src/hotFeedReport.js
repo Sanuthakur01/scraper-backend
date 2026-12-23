@@ -1,4 +1,4 @@
-import { HotPost } from './hotFeed.js';
+import { HotPost, postUrl } from './hotFeed.js';
 import { hotFeedFilters } from './hotFeedFilters.js';
 import { contactKey } from './outcomes.js';
 
@@ -20,7 +20,7 @@ export async function hotFeedReport({ start, end, from, to }, view) {
       const values = a.field === 'phone' ? post.phones : post.emails;
       const value = values?.find(v => contactKey(a.field,v) === a.key) || a.key;
       rows.push({
-        id: String(a._id), post: post.activity, position: post.position || '', closed: !!post.closed,
+        id: String(a._id), post: post.activity, url: postUrl(post), position: post.position || '', closed: !!post.closed,
         courses, company, hrName, view: group, field: a.field, key: a.key, value,
         student: a.student, assignedAt: a.assignedAt, staff: person(a.assignedBy),
         endedAt: a.endedAt || null, endedBy: a.endedAt ? person(a.endedBy) : '',

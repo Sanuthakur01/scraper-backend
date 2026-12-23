@@ -430,6 +430,8 @@ Under each page title, a yellow note names the sites that gave no new data in th
 | Command | What it does |
 |---|---|
 | `npm run collect` | The whole pipeline: LinkedIn and Indeed (Apify) + Naukri and Glassdoor (scraper) → database. Needs `APIFY_TOKEN`, `MONGODB_URI`, and the scraper setup |
+| `npm run hot-feed:naukri` | Search all configured courses on Naukri for the last 24 hours. Read full pages and add only listings with a published email or phone to Hot Feed. Uses the local scraper without Apify or automatic Apollo lookups. |
+| `npm run hot-feed:naukri -- --file data/raw/naukri-<timestamp>.json --dry-run --limit 10` | Test up to ten recent listings from a saved search without database access. The 24-hour window still ends at command start. Omit `--file` to perform fresh searches and omit `--dry-run` to save. |
 | `npm run collect -- --days 30 --course production-support --limit Naukri=3000,Glassdoor=300` | A one-course catch-up: that course's searches only, postings from the last 30 days (the sites offer no more), reading up to 3,000 per search on Naukri (as far as Naukri pages) and 300 on Glassdoor. `--limit 300` sets every platform. New jobs are dated by when they were posted; jobs already stored are matched, not added again, and LinkedIn skips them (Apify doesn't charge for them). Add `DISABLED_SOURCES=Indeed` in front to leave out a platform. Done for Production Support on 23 Oct 2026 |
 | `npm start` | Start the dashboard server (serves the built dashboard from `client/out`) |
 | `npm run build` | Build the Next.js dashboard (in `client/`) to static files. Needs `npm install --prefix client` once |

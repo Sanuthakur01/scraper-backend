@@ -11,6 +11,7 @@
     "build": "node server/scripts/build-dashboard.js",
     "start": "npm start -w server",
     "collect": "npm run collect -w server --",
+    "hot-feed:naukri": "node server/scripts/collect-naukri-hot-feed.js",
     "reclassify": "npm run reclassify -w server --",
     "refresh-skills": "npm run refresh-skills -w server --",
     "replay": "npm run replay -w server --",

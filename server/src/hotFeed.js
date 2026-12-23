@@ -11,9 +11,13 @@ const assignment = new mongoose.Schema({
 });
 const schema = new mongoose.Schema({
   activity: { type: String, required: true, unique: true },
+  // Older rows have neither field and use the original LinkedIn activity URL.
+  source: { type: String, enum: ['LinkedIn','Naukri'] },
+  sourceUrl: String,
   postedAt: { type: Date, required: true, index: true },
   author: String, profile: String, headline: String, text: String,
   position: String, review: Boolean, fromExtraSearch: Boolean, emails: [String], phones: [String],
+  reviewDecision: { type: String, enum: ['filtered','nonfiltered'] },
   assignments: [assignment], notes: [{ text: String, at: Date, by: person }],
   closed: { type: Boolean, default: false },
   changedBy: person,
@@ -35,11 +39,12 @@ function indexFields(post) {
     phoneKeys: [...new Set(post.phones.map(p=>phoneKey(p)||p))] };
 }
 schema.pre('save', function() {
-  if (this.feedIndex?.version !== revision() || this.isModified('position') || this.isModified('text')) {
+  if (this.feedIndex?.version !== revision() || this.isModified('position') || this.isModified('text') || this.isModified('reviewDecision')) {
     this.feedIndex = indexFields(this);
   }
 });
 export const HotPost = mongoose.model('HotPost', schema);
+export const postUrl = post => post.sourceUrl || 'https://www.linkedin.com/feed/update/urn:li:activity:'+post.activity+'/';
 
 let indexing;
 export function ensureFeedIndex() {
@@ -51,7 +56,7 @@ async function indexMissing() {
   const missing = { 'feedIndex.version': { $ne: revision() } };
   let count=0;
   while (true) {
-    const rows=await HotPost.find(missing,'text position author profile fromExtraSearch phones __v')
+    const rows=await HotPost.find(missing,'source text position author profile fromExtraSearch reviewDecision phones __v')
       .limit(250).lean();
     if (!rows.length) return count;
     const result=await HotPost.collection.bulkWrite(rows.map(post=>({updateOne:{
@@ -119,7 +124,10 @@ export function prepareFeed(items, end = null) {
 }
 
 export async function importFeed(items, end = null) {
-  const posts = prepareFeed(items, end);
+  return insertFeedPosts(prepareFeed(items, end));
+}
+
+export async function insertFeedPosts(posts) {
   if (!posts.length) return { unique: 0, inserted: 0 };
   await HotPost.init();
   // Replays never change an edited title, contact or assignment.

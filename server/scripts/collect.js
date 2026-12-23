@@ -10,6 +10,7 @@
 // A one-course catch-up: `npm run collect -- --days 30 --course production-support --limit Naukri=3000,Glassdoor=300`
 // After the collection, the new Naukri jobs' full pages are read for the contact details written in them
 // (src/collector/naukriDetails.js; NAUKRI_DETAILS=0 skips this).
+import fs from 'node:fs';
 import { config } from '../src/config.js';
 import { searchesOf } from '../src/config/courses.js';
 import { experienceRangeText } from '../src/config/filters.js';
@@ -18,6 +19,8 @@ import { connectDb, disconnectDb } from '../src/db.js';
 import { collect, coursesFor, limitFor, perSearch, stopActiveRun } from '../src/collector/collect.js';
 import { apifyCost, checkApifyCredit, createApifyFetcher } from '../src/collector/apify.js';
 import { createDetailsFetcher, enrichNaukriDetails } from '../src/collector/naukriDetails.js';
+import { collectNaukriPosts, naukriCandidates } from '../src/collector/naukriHotFeed.js';
+import { siteFromUrl } from '../src/addedJobs.js';
 import { createScraperFeedFetcher, stopScrapers } from '../src/collector/scraperFeed.js';
 
 // Ctrl+C or closing the window: close the scraper browsers and release the lock before exiting, so
@@ -167,9 +170,20 @@ try {
   // The collection is saved already; a problem here only means those pages are read next run.
   if (config.naukriDetails.enabled && !stopping) {
     console.log('');
+    const snapshot = run.platforms.find(p=>p.platform==='Naukri')?.rawFile;
+    const pages = new Map();
+    const read = createDetailsFetcher({ ...config.scraper, delaySeconds: config.naukriDetails.delaySeconds });
     try {
       await enrichNaukriDetails({
-        fetchDetails: createDetailsFetcher({ ...config.scraper, delaySeconds: config.naukriDetails.delaySeconds }),
+        // Share the actual page, never a dashboard job's merged/manual contacts.
+        fetchDetails: async jobs => {
+          const results = await read(jobs);
+          if (snapshot) for (const job of jobs) {
+            const site = siteFromUrl(job.url);
+            if (site?.platform==='Naukri') pages.set(site.sourceId,results.get(job.id));
+          }
+          return results;
+        },
         limit: config.naukriDetails.limit,
         days: config.naukriDetails.days,
         runId: run._id,
@@ -177,6 +191,17 @@ try {
       });
     } catch (err) {
       console.log(`  Naukri job pages not read: ${err.message} (the collection itself is saved; the next run reads them).`);
+    }
+    if (pages.size && !stopping) {
+      try {
+        const {searches,startedAt} = JSON.parse(fs.readFileSync(snapshot,'utf8'));
+        const candidates = naukriCandidates(searches,new Date(startedAt)).filter(c=>pages.has(c.id));
+        const stats = await collectNaukriPosts(candidates,async()=>pages);
+        console.log('Hot Feed: '+stats.inserted+' new Naukri posts from the pages already read.');
+      } catch (err) {
+        console.error('Naukri Hot Feed import failed: '+err.message);
+        process.exitCode=1;
+      }
     }
   }
 } catch (err) {

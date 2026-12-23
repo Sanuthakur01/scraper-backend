@@ -4,7 +4,7 @@ import { Lookup } from './hotApollo.js';
 import { priorAssignments } from './hotFeedAssignments.js';
 
 const order = {postedAt:-1, _id:-1};
-const courses = ['data-analyst','data-science','production-support'];
+const courses = ['data-analyst','data-science','data-engineering','production-support'];
 const sumIf = condition => ({$sum:{$cond:[condition,1,0]}});
 const any = array => ({$gt:[{$size:array},0]});
 const none = array => ({$eq:[{$size:array},0]});
@@ -35,8 +35,8 @@ function searchStages(search) {
   const words = search.split(/\s+/).filter(Boolean).map(word=>new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i'));
   return [
     {$set:{
-      url:{$concat:['https://www.linkedin.com/feed/update/urn:li:activity:','$activity','/']},
-      sources:{$cond:[any('$apollo'),'LinkedIn Apollo',{$cond:[{$or:[any('$phones'),any('$emails')]},'LinkedIn','']}]},
+      url:{$ifNull:['$sourceUrl',{$concat:['https://www.linkedin.com/feed/update/urn:li:activity:','$activity','/']}]},
+      sources:{$concat:[{$ifNull:['$source','LinkedIn']},{$cond:[any('$apollo'),' Apollo','']}]},
     }},
     {$match:{$and:words.map(word=>({$or:fields.map(field=>({[field]:word}))}))}},
   ];
@@ -98,7 +98,7 @@ const extractionTotals=[
 
 export async function hotFeedPage(query, known=null) {
   const exporting=query.export==='1';
-  const {view='all',course,city,exp,hours,search='',filter='All posts',after,pin} = query;
+  const {view='all',source,course,city,exp,hours,search='',filter='All posts',after,pin} = query;
   if (known!==null && (after || exporting || !Array.isArray(known) || known.length>20000 ||
     known.some(key=>typeof key!=='string' || key.length>90))) invalid();
   const size=exporting ? 500 : Math.max(1,Math.ceil((known?.length || 0)/50))*50;
@@ -107,6 +107,9 @@ export async function hotFeedPage(query, known=null) {
     || (hours && !['0','1','24','168'].includes(hours))
     || (pin && !/^[a-f0-9]{24}$/i.test(pin))) invalid();
   const scope = view==='all' ? {} : {'feedIndex.filtered':view==='filtered'};
+  if (source==='Naukri') scope.source='Naukri';
+  else if (source==='LinkedIn') scope.source={$ne:'Naukri'};
+  else if (source && source!=='all') invalid();
   const apolloView=filter==='Apollo phones';
   const range=apolloView ? apolloRange(query) : null;
   const extractedAt={$ifNull:['$$l.extractedAt','$$l.updatedAt']};
