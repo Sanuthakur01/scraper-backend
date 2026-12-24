@@ -234,6 +234,8 @@ test('Apollo failures need an explicit retry and no-match results are cached',as
   assert.equal((await (await start()).json()).state,'failed');
   const failed=(await load())[0].contacts[0];
   assert.equal(failed.lookup,'failed');
+  assert.equal(failed.lookupReason,'rate-limit');
+  assert.equal(failed.lookupHttpStatus,429);
   assert.ok(failed.retryAt);
   assert.equal((await start()).status,409);
   assert.equal(calls,1);
@@ -513,11 +515,87 @@ test('Apollo immediately resolves skipped and failed enrichments without schedul
     const result=await lookup(post,email);
     assert.equal((await result.json()).state,failed?'failed':'missing');
     const contact=(await page({search:email})).posts[0].contacts[0];
-    assert.equal(contact.lookupReason,failed?undefined:'skipped');
+    assert.equal(contact.lookupReason,failed?'enrichment':'skipped');
     assert.equal((await Lookup.findById(email)).nextPollAt,undefined);
     await lookup(post,email);
     assert.equal(calls,1);
   }
+});
+
+test('Apollo records actionable failures without retaining provider messages or callback secrets',async()=>{
+  for (const [http,code,reason] of [
+    [401,'INVALID_API_KEY','auth'],[403,'FORBIDDEN','permission'],[403,'INSUFFICIENT_CREDITS','credits'],
+    [400,'BAD_PARAMETER','invalid-request'],[429,'RATE_LIMIT','rate-limit'],[503,'','unavailable'],
+    [200,'','invalid-response'],[200,'PHONE.CREDITS_EXHAUSTED','credits'],
+  ]) {
+    const email=reason+'-'+http+'@errors.test';
+    const fetchError=async()=>code
+      ? Response.json({error_details:{code,message:'private URL and key'}},{status:http})
+      : new Response('private URL and key',{status:http});
+    await requestPhone(email,fetchError);
+    const result=await Lookup.findById(email).lean();
+    assert.equal(result.state,'failed');
+    assert.equal(result.reason,reason);
+    assert.equal(result.httpStatus,http);
+    assert.ok(!JSON.stringify(result).includes('private URL'));
+  }
+});
+
+test('A lost Apollo acknowledgement still allows a verified callback, until a manual retry replaces it',async()=>{
+  const hooks=[];
+  const lost=async(url,opts)=>{
+    hooks.push(new URL(JSON.parse(opts.body).webhook_url).pathname);
+    throw new DOMException('timeout','TimeoutError');
+  };
+  const deliver=(hook,email)=>fetch(new URL(hook,base),{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({people:[{email,phone_numbers:[{type_cd:'mobile',status_cd:'valid_number',sanitized_number:'+12025550129'}]}]})});
+  const email='delayed@errors.test';
+  await requestPhone(email,lost);
+  assert.equal((await Lookup.findById(email)).reason,'request-timeout');
+  assert.equal((await deliver(hooks[0],email)).status,200);
+  const result=await Lookup.findById(email);
+  assert.equal(result.state,'found');
+  assert.equal(result.reason,null);
+  assert.equal(result.digest,undefined);
+  assert.equal((await deliver(hooks[0],email)).status,404);
+  const retry='replaced@errors.test';
+  await requestPhone(retry,lost);
+  await requestPhone(retry,lost,(await Lookup.findById(retry)).updatedAt);
+  assert.equal((await deliver(hooks[1],retry)).status,404);
+  assert.equal((await deliver(hooks[2],retry)).status,200);
+});
+
+test('Apollo webhook validation failures switch to polling only on an explicit retry',async t=>{
+  const key=config.apolloKey;
+  t.after(()=>{config.apolloKey=key;});
+  config.apolloKey='test-only-key';
+  const email='invalidcallback@errors.test';
+  const requests=[];
+  const start=async(url,opts)=>{
+    requests.push(JSON.parse(opts.body));
+    if (requests.length===1) return Response.json({error_details:{code:'SEARCH.VALIDATION.WEBHOOK_URL_REQUIRED'}},{status:400});
+    return Response.json({person:{},phone_enrichment:{status:'pending'},request_id_str:'789'});
+  };
+  await requestPhone(email,start);
+  const rejected=await Lookup.findById(email);
+  assert.equal(rejected.reason,'webhook');
+  assert.equal(requests.length,1);
+  await Promise.all([requestPhone(email,start,rejected.updatedAt),requestPhone(email,start,rejected.updatedAt)]);
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].poll_only,true);
+  assert.equal(requests[1].webhook_url,undefined);
+  await Lookup.updateOne({_id:email},{nextPollAt:new Date(0)});
+  await checkApolloLookups(async(url,opts)=>{
+    assert.equal(opts.method,'GET');
+    assert.ok(url.endsWith('/789'));
+    return Response.json({webhook_result:{people:[{email,phone_numbers:[
+      {type_cd:'mobile',status_cd:'valid_number',sanitized_number:'+12025550121'},
+    ]}]}});
+  });
+  const result=await Lookup.findById(email);
+  assert.equal(result.state,'found');
+  assert.deepEqual(result.phones.toObject(),['+12025550121']);
+  assert.equal(result.httpStatus,null);
 });
 
 test('Apollo polls a shared pending request once, respects retry hints and accepts only verified phone results',async t=>{

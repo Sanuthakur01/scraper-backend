@@ -9,7 +9,7 @@ const lookupSchema = new mongoose.Schema({
   phones: [String], expires: Date,
   requestedBy: { userId:String, name:String, email:String },
   requestedAt: Date, requestedFrom: mongoose.Schema.Types.ObjectId, extractedAt: Date,
-  requestId: String, nextPollAt: Date, reason: String,
+  requestId: String, nextPollAt: Date, reason: String, httpStatus: Number, pollOnly: Boolean,
 }, { timestamps: true });
 lookupSchema.index({ state:1, nextPollAt:1 });
 lookupSchema.index({ state:1, expires:1 });
@@ -25,14 +25,36 @@ const clearPending = { digest:1, requestId:1, nextPollAt:1 };
 const isFailure = status => ['failed','error','failure'].includes(status);
 const isSkipped = status => ['skipped','not_attempted'].includes(status);
 
+// Only store a category and HTTP status. Apollo errors can echo the address,
+// API credentials or the one-time callback URL.
+function failureReason(body, http) {
+  const details = [body?.phone_enrichment, body?.people?.[0], body];
+  const codes = details.flatMap(d => [d?.error_details?.code,d?.error_code,d?.code,d?.reason])
+    .filter(v=>typeof v==='string').join(' ').toUpperCase();
+  if (http===401 || /INVALID_API_KEY|UNAUTHENTICATED/.test(codes)) return 'auth';
+  if (http===429 || /RATE_LIMIT|TOO_MANY_REQUESTS/.test(codes)) return 'rate-limit';
+  const creditError = /(?:insufficient|not enough|out of|no remaining) (?:\w+ ){0,3}credits?\b/i;
+  if (http===402 || /CREDITS?/.test(codes) || details.some(d=>
+    [d?.error,d?.message,d?.error_details?.message].some(s=>typeof s==='string' && creditError.test(s)))) return 'credits';
+  if (http===403 || /ACCESS_DENIED|FORBIDDEN|PERMISSION/.test(codes)) return 'permission';
+  if ([400,422].includes(http) && /WEBHOOK_URL/.test(codes)) return 'webhook';
+  if ([400,422].includes(http)) return 'invalid-request';
+  if (http>=500) return 'unavailable';
+  return http>=400 ? 'rejected' : 'enrichment';
+}
+
 // Both delivery paths race on the same pending attempt. A late callback or poll
 // cannot replace a completed result or a newer manual retry.
-async function finish(digest, state, phones=[], reason=null, email) {
-  const filter = {digest, state:'pending', expires:{$gt:new Date()}};
+async function finish(digest, state, phones=[], reason=null, email, httpStatus=null) {
+  const resultReady = state==='found' || state==='missing';
+  const filter = {digest, state:resultReady ? {$in:['pending','failed']} : 'pending', expires:{$gt:new Date()}};
   if (email) filter._id = String(email).trim().toLowerCase();
+  // A lost acknowledgement does not mean Apollo stopped work. Keep accepting
+  // its one-time callback until expiry or an explicit retry.
+  const uncertain = ['network','request-timeout','unavailable','invalid-response'].includes(reason);
   const result = await Lookup.updateOne(filter, {
-    $set:{state,phones,reason,extractedAt:state==='found' ? new Date() : null},
-    $unset:clearPending,
+    $set:{state,phones,reason,httpStatus,extractedAt:state==='found' ? new Date() : null},
+    $unset:uncertain ? {requestId:1,nextPollAt:1} : clearPending,
   });
   return result.matchedCount ? 200 : 404;
 }
@@ -40,7 +62,7 @@ async function finish(digest, state, phones=[], reason=null, email) {
 async function receiveResult(digest, body) {
   const people = body?.people;
   const who = people?.[0];
-  if (isFailure(body?.status) || isFailure(who?.status)) return finish(digest,'failed',[],null,who?.email);
+  if (isFailure(body?.status) || isFailure(who?.status)) return finish(digest,'failed',[],failureReason(body),who?.email);
   if (isSkipped(body?.status) || isSkipped(who?.status)) return finish(digest,'missing',[],'skipped',who?.email);
   if (body?.missing_records===1 && Array.isArray(people) && !people.length) return finish(digest,'missing');
   if (!Array.isArray(people) || people.length!==1 || !who || typeof who!=='object') return 400;
@@ -60,12 +82,16 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
   const token = randomBytes(32).toString('hex');
   const digest = hash(token);
   // Only the winning claim gets credit. A retry replaces a failed attempt's requester.
-  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000), reason:null,
+  const pending = { digest, state: 'pending', expires: new Date(Date.now()+3600000), reason:null, httpStatus:null, pollOnly:false,
     requestedAt:new Date(), requestedFrom:postId ?? null,
     requestedBy:person ? { userId:person.userId, name:person.name, email:person.email?.trim().toLowerCase() } : null };
   if (retryAt) {
     // Claim this specific failure once, even if two staff retry at the same time.
-    const result = await Lookup.updateOne({ _id: email, state: 'failed', updatedAt: retryAt }, { $set: pending });
+    const failed = { _id: email, state: 'failed', updatedAt: retryAt };
+    // If Apollo rejected the callback URL, use its polling alternative on
+    // the next manual attempt. Never send two enrichment requests per click.
+    pending.pollOnly = Boolean(await Lookup.exists({...failed,reason:'webhook'}));
+    const result = await Lookup.updateOne(failed, { $set: pending });
     if (!result.matchedCount) return;
   } else {
     try {
@@ -75,21 +101,23 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
       throw error;
     }
   }
-  let body;
+  let response,body;
   try {
-    const response = await request('https://api.apollo.io/api/v1/people/match', {
+    response = await request('https://api.apollo.io/api/v1/people/match', {
       method: 'POST', headers: { 'x-api-key': config.apolloKey, 'Content-Type': 'application/json', 'Cache-Control':'no-cache' },
       body: JSON.stringify({ email, reveal_phone_number: true, reveal_personal_emails: false,
-        webhook_url: config.apolloOrigin + '/api/hot-feed/apollo/' + token }),
+        ...(pending.pollOnly ? {poll_only:true} : {webhook_url: config.apolloOrigin + '/api/hot-feed/apollo/' + token}) }),
       signal: AbortSignal.timeout(15000),
     });
-    if (!response.ok) return finish(digest,'failed');
-    body = await response.json();
-  } catch {
-    return finish(digest,'failed');
+    body = await response.json().catch(()=>null);
+  } catch (error) {
+    return finish(digest,'failed',[],error?.name==='TimeoutError'?'request-timeout':'network');
   }
+  const fail = reason=>finish(digest,'failed',[],reason,null,response.status);
   const status = body?.phone_enrichment?.status;
-  if (isFailure(status) || isFailure(body?.status)) return finish(digest,'failed');
+  if (!response.ok || isFailure(status) || isFailure(body?.status) || body?.error || body?.error_details?.code)
+    return fail(failureReason(body,response.status));
+  if (!status && (!body || !Object.hasOwn(body,'person'))) return fail('invalid-response');
   if (isSkipped(status)) return finish(digest,'missing',[],'skipped');
   if (status!=='pending' && !body?.person) return finish(digest,'missing');
   // Only the top-level string is safe. The numeric ID can lose precision.
@@ -97,6 +125,8 @@ export async function requestPhone(email, request = fetch, retryAt, person, post
   if (status==='pending' && typeof id==='string' && /^-?\d{1,19}$/.test(id)) {
     await Lookup.updateOne({digest,state:'pending'},{$set:{requestId:id,nextPollAt:new Date(Date.now()+10000)}},
       {timestamps:false});
+  } else if (pending.pollOnly) {
+    return fail('no-poll-id');
   }
   // Older responses without a pollable ID can still arrive through the webhook.
 }
@@ -127,6 +157,7 @@ async function pollResult(row, request) {
   }
   const details=body?.error_details;
   if (stopCodes.has(details?.code) || [401,403].includes(response?.status)) {
+    if (row.pollOnly) return finish(digest,'failed',[],stopCodes.has(details?.code)?'no-poll-id':'poll-permission',null,response.status);
     // A key may allow enrichment but not status reads. Preserve webhook delivery.
     await Lookup.updateOne(active,{$unset:{nextPollAt:1}},{timestamps:false});
     return;
@@ -147,7 +178,7 @@ export async function checkApolloLookups(request=fetch) {
     {$set:{state:'failed',reason:'timeout'},$unset:clearPending});
   if (!config.apolloKey) return;
   const due=await Lookup.find({state:'pending',expires:{$gt:now},nextPollAt:{$lte:now},requestId:{$type:'string'}},
-    'digest requestId nextPollAt requestedAt expires').sort({nextPollAt:1}).limit(4).lean();
+    'digest requestId nextPollAt requestedAt expires pollOnly').sort({nextPollAt:1}).limit(4).lean();
   await Promise.all(due.map(row=>pollResult(row,request)));
 }
 

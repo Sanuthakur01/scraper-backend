@@ -62,7 +62,10 @@ function view(post, lookups, history, range) {
       if (c.lookup==='pending') c.lookupStartedAt = found.requestedAt ?? found.createdAt;
       if (found?.reason) c.lookupReason = found.reason;
       if (['ready','failed'].includes(c.lookup) && !apolloReady()) c.lookup = 'offline';
-      if (c.lookup==='failed') c.retryAt = found.updatedAt;
+      if (c.lookup==='failed') {
+        c.retryAt = found.updatedAt;
+        if (found.httpStatus>=400) c.lookupHttpStatus = found.httpStatus;
+      }
     }
   }
   const {version,phoneKeys,filtered,...fields}=post.feedIndex || hotFeedFilters(post);
@@ -74,7 +77,7 @@ function view(post, lookups, history, range) {
 async function phoneLookups(posts) {
   const emails = posts.filter(p=>!p.phones.length).flatMap(p=>p.emails);
   if (!emails.length) return new Map();
-  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt requestedBy extractedAt requestedAt createdAt reason').lean();
+  const rows = await Lookup.find({_id:{$in:emails}}, 'phones state updatedAt requestedBy extractedAt requestedAt createdAt reason httpStatus').lean();
   return new Map(rows.map(r=>[r._id,r]));
 }
 
